@@ -209,12 +209,23 @@ jobs:
           du -sh "${ARKUIX_DIR}"
           df -h /
 
-      - name: Compute prebuilts config hash
+      - name: Compute prebuilts & MoltenVK cache keys
         id: prebuilts-hash
         run: |
           HASH="$(shasum -a 256 "${ARKUIX_DIR}/build_plugins/prebuilts_download_config.json" | awk '{print $1}' | cut -c1-16)"
+          MVK_SHA="$(git -C "${ARKUIX_DIR}/third_party/MoltenVK" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
           echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
-          echo "Prebuilts config hash: ${HASH}"
+          echo "mvk_sha=${MVK_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Prebuilts config hash: ${HASH}, MoltenVK SHA: ${MVK_SHA}"
+
+      - name: Restore MoltenVK static xcframework cache (saves ~60 min)
+        id: moltenvk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/arkui-x/third_party/MoltenVK/Package/Release/MoltenVK/static/MoltenVK.xcframework
+          key: arkuix-moltenvk-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
+          restore-keys: |
+            arkuix-moltenvk-${{ inputs.runner }}-
 
       - name: Restore prebuilt toolchain archives cache
         id: prebuilts-cache
@@ -341,8 +352,8 @@ jobs:
             while true; do
               sleep 300
               echo "=== [HEARTBEAT $(date -u +%H:%M:%S)] Top processes & disk ==="
-              ps -eo pcpu,pmem,comm -r | head -n 8 || true
-              df -h / | tail -n 1 || true
+              ps -eo pcpu,pmem,comm -r | awk 'NR<=8' || true
+              df -h / | awk 'NR==2' || true
               ccache -s 2>/dev/null | grep -E "Cacheable|Hits|Misses|Cache size" || true
             done
           ) &
@@ -365,6 +376,13 @@ jobs:
             echo "::error::ArkUI-X iOS build failed with exit code ${BUILD_RC}"
             exit "${BUILD_RC}"
           fi
+
+      - name: Save MoltenVK static xcframework cache (if built)
+        if: always() && steps.moltenvk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/arkui-x/third_party/MoltenVK/Package/Release/MoltenVK/static/MoltenVK.xcframework
+          key: arkuix-moltenvk-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
 
       - name: Save ccache for next relay / incremental build
         if: always()
