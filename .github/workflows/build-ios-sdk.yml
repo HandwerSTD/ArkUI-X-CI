@@ -422,7 +422,97 @@ jobs:
           #include <math.h>
           int main(void) { return 0; }
           EOF
-          echo "Smoke test PASSED!"
+          echo "macOS SDK smoke test PASSED!"
+
+          # 5. Fix Xcode 16.4 / iOS 18.5 SDK Foundation/NSObjCRuntime.h compatibility with prebuilt Clang 14.
+          #    When compiling ObjC++ (.mm) with prebuilt LLVM 14 against iPhoneOS18.5.sdk / iPhoneSimulator18.5.sdk,
+          #    NSInteger / NSUInteger / NSIntegerMax may not be visible before NSGetSizeAndAlignment in NSObjCRuntime.h.
+          #    Patch both iphoneos and iphonesimulator SDKs safely (guarded by #ifndef NSINTEGER_DEFINED) and smoke-test.
+          IOS_SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          IOSSIM_SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          echo "iPhoneOS SDK: ${IOS_SDK_PATH}"
+          echo "iPhoneSimulator SDK: ${IOSSIM_SDK_PATH}"
+
+          sudo python3 - "${IOS_SDK_PATH}" "${IOSSIM_SDK_PATH}" << 'EOF'
+          import sys
+          from pathlib import Path
+
+          marker = "/* arkui-x clang14 nsinteger fix */"
+          fallback = f"""{marker}
+          #if defined(__clang__) && __clang_major__ < 15
+          #if __has_include(<objc/NSObjCRuntime.h>)
+          #include <objc/NSObjCRuntime.h>
+          #endif
+          #ifndef NSINTEGER_DEFINED
+          #include <limits.h>
+          #if defined(__LP64__) && __LP64__
+          typedef long NSInteger;
+          typedef unsigned long NSUInteger;
+          #define NSIntegerMax    LONG_MAX
+          #define NSIntegerMin    LONG_MIN
+          #define NSUIntegerMax   ULONG_MAX
+          #else
+          typedef int NSInteger;
+          typedef unsigned int NSUInteger;
+          #define NSIntegerMax    INT_MAX
+          #define NSIntegerMin    INT_MIN
+          #define NSUIntegerMax   UINT_MAX
+          #endif
+          #define NSINTEGER_DEFINED 1
+          #endif
+          #endif
+          """
+
+          for sdk_str in sys.argv[1:]:
+              hp = Path(sdk_str) / "System/Library/Frameworks/Foundation.framework/Headers/NSObjCRuntime.h"
+              if not hp.exists():
+                  print(f"[PATCH] Not found: {hp}")
+                  continue
+              text = hp.read_text(encoding="utf-8", errors="ignore")
+              if marker in text:
+                  print(f"[PATCH] Already patched: {hp}")
+                  continue
+              # Print include lines around NSObjCRuntime.h for diagnostic visibility
+              for idx, line in enumerate(text.splitlines()[:40], 1):
+                  if "include" in line or "import" in line or "NSInteger" in line:
+                      print(f"  {hp.name}:{idx}: {line}")
+              anchor = "FOUNDATION_EXPORT const char *NSGetSizeAndAlignment"
+              if anchor in text:
+                  text = text.replace(anchor, fallback + "\n" + anchor, 1)
+                  hp.write_text(text, encoding="utf-8")
+                  print(f"[PATCH] Injected NSInteger/NSUInteger Clang 14 fallback into {hp}")
+              else:
+                  print(f"[PATCH] Anchor not found in {hp}; prepending after first #include")
+                  lines = text.splitlines(keepends=True)
+                  out = []
+                  inserted = False
+                  for line in lines:
+                      out.append(line)
+                      if not inserted and ("#include" in line or "#import" in line):
+                          out.append(fallback + "\n")
+                          inserted = True
+                  hp.write_text("".join(out), encoding="utf-8")
+          EOF
+
+          # Immediate 5-second ObjC++ smoke test against BOTH iPhoneOS and iPhoneSimulator SDKs
+          echo "=== Smoke testing prebuilt Clang 14 with iPhoneOS & iPhoneSimulator SDKs ==="
+          for pair in "iphoneos:${IOS_SDK_PATH}:-miphoneos-version-min=10.0" "iphonesimulator:${IOSSIM_SDK_PATH}:-miphonesimulator-version-min=10.0"; do
+            IFS=':' read -r sdk_name sdk_path min_flag <<< "${pair}"
+            echo "Testing ${sdk_name} (${sdk_path})..."
+            "${ARKUIX_DIR}/prebuilts/clang/ohos/darwin-arm64/llvm/bin/clang++" \
+              -arch arm64 -std=c++17 -fobjc-call-cxx-cdtors \
+              -isysroot "${sdk_path}" "${min_flag}" \
+              -x objective-c++ -fsyntax-only - << 'EOF'
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #import <QuartzCore/QuartzCore.h>
+          #import <Metal/Metal.h>
+          #import <AVFoundation/AVFoundation.h>
+          #import <WebKit/WebKit.h>
+          int main() { NSInteger x = NSNotFound; return (int)(x == 0); }
+          EOF
+            echo "${sdk_name} ObjC++ smoke test PASSED!"
+          done
 
       - name: Build ArkUI-X iOS SDK (with soft timeout & live heartbeat)
         id: build
