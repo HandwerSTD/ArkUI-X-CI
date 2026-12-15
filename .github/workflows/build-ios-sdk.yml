@@ -424,85 +424,20 @@ jobs:
           EOF
           echo "macOS SDK smoke test PASSED!"
 
-          # 5. Fix Xcode 16.4 / iOS 18.5 SDK Foundation/NSObjCRuntime.h compatibility with prebuilt Clang 14.
-          #    When compiling ObjC++ (.mm) with prebuilt LLVM 14 against iPhoneOS18.5.sdk / iPhoneSimulator18.5.sdk,
-          #    NSInteger / NSUInteger / NSIntegerMax may not be visible before NSGetSizeAndAlignment in NSObjCRuntime.h.
-          #    Patch both iphoneos and iphonesimulator SDKs safely (guarded by #ifndef NSINTEGER_DEFINED) and smoke-test.
+          # 5. Diagnose & fix iOS 18.5 SDK (Xcode 16.4) ObjC++ compilation.
+          #    First test prebuilt Clang 14 with explicit -target arm64-apple-ios / arm64-apple-ios-simulator
+          #    (build_plugins/toolchain/ios/BUILD.gn passed -target for arm64_sim but omitted it for arm64 device,
+          #    causing TargetConditionals.h to evaluate TARGET_OS_OSX=1 -> missing CVDisplayLink.h & NSInteger).
+          #    If prebuilt Clang 14 still cannot parse iPhoneOS18.5.sdk headers, cleanly switch iOS C/C++/ObjC++
+          #    compilation to Xcode's native ARM64 clang/clang++ while keeping prebuilt llvm-ar for @rspfile support.
           IOS_SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
           IOSSIM_SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          PREBUILT_CXX="${ARKUIX_DIR}/prebuilts/clang/ohos/darwin-arm64/llvm/bin/clang++"
+          XCODE_CXX="$(xcrun --find clang++)"
           echo "iPhoneOS SDK: ${IOS_SDK_PATH}"
           echo "iPhoneSimulator SDK: ${IOSSIM_SDK_PATH}"
 
-          sudo python3 - "${IOS_SDK_PATH}" "${IOSSIM_SDK_PATH}" << 'EOF'
-          import sys
-          from pathlib import Path
-
-          marker = "/* arkui-x clang14 nsinteger fix */"
-          fallback = f"""{marker}
-          #if defined(__clang__) && __clang_major__ < 15
-          #if __has_include(<objc/NSObjCRuntime.h>)
-          #include <objc/NSObjCRuntime.h>
-          #endif
-          #ifndef NSINTEGER_DEFINED
-          #include <limits.h>
-          #if defined(__LP64__) && __LP64__
-          typedef long NSInteger;
-          typedef unsigned long NSUInteger;
-          #define NSIntegerMax    LONG_MAX
-          #define NSIntegerMin    LONG_MIN
-          #define NSUIntegerMax   ULONG_MAX
-          #else
-          typedef int NSInteger;
-          typedef unsigned int NSUInteger;
-          #define NSIntegerMax    INT_MAX
-          #define NSIntegerMin    INT_MIN
-          #define NSUIntegerMax   UINT_MAX
-          #endif
-          #define NSINTEGER_DEFINED 1
-          #endif
-          #endif
-          """
-
-          for sdk_str in sys.argv[1:]:
-              hp = Path(sdk_str) / "System/Library/Frameworks/Foundation.framework/Headers/NSObjCRuntime.h"
-              if not hp.exists():
-                  print(f"[PATCH] Not found: {hp}")
-                  continue
-              text = hp.read_text(encoding="utf-8", errors="ignore")
-              if marker in text:
-                  print(f"[PATCH] Already patched: {hp}")
-                  continue
-              # Print include lines around NSObjCRuntime.h for diagnostic visibility
-              for idx, line in enumerate(text.splitlines()[:40], 1):
-                  if "include" in line or "import" in line or "NSInteger" in line:
-                      print(f"  {hp.name}:{idx}: {line}")
-              anchor = "FOUNDATION_EXPORT const char *NSGetSizeAndAlignment"
-              if anchor in text:
-                  text = text.replace(anchor, fallback + "\n" + anchor, 1)
-                  hp.write_text(text, encoding="utf-8")
-                  print(f"[PATCH] Injected NSInteger/NSUInteger Clang 14 fallback into {hp}")
-              else:
-                  print(f"[PATCH] Anchor not found in {hp}; prepending after first #include")
-                  lines = text.splitlines(keepends=True)
-                  out = []
-                  inserted = False
-                  for line in lines:
-                      out.append(line)
-                      if not inserted and ("#include" in line or "#import" in line):
-                          out.append(fallback + "\n")
-                          inserted = True
-                  hp.write_text("".join(out), encoding="utf-8")
-          EOF
-
-          # Immediate 5-second ObjC++ smoke test against BOTH iPhoneOS and iPhoneSimulator SDKs
-          echo "=== Smoke testing prebuilt Clang 14 with iPhoneOS & iPhoneSimulator SDKs ==="
-          for pair in "iphoneos:${IOS_SDK_PATH}:-miphoneos-version-min=10.0" "iphonesimulator:${IOSSIM_SDK_PATH}:-miphonesimulator-version-min=10.0"; do
-            IFS=':' read -r sdk_name sdk_path min_flag <<< "${pair}"
-            echo "Testing ${sdk_name} (${sdk_path})..."
-            "${ARKUIX_DIR}/prebuilts/clang/ohos/darwin-arm64/llvm/bin/clang++" \
-              -arch arm64 -std=c++17 -fobjc-call-cxx-cdtors \
-              -isysroot "${sdk_path}" "${min_flag}" \
-              -x objective-c++ -fsyntax-only - << 'EOF'
+          SMOKE_SRC=$(cat << 'EOF'
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
           #import <QuartzCore/QuartzCore.h>
@@ -511,8 +446,70 @@ jobs:
           #import <WebKit/WebKit.h>
           int main() { NSInteger x = NSNotFound; return (int)(x == 0); }
           EOF
-            echo "${sdk_name} ObjC++ smoke test PASSED!"
-          done
+          )
+
+          echo "=== [Diagnostic] Prebuilt Clang 14 TargetConditionals without vs with -target ==="
+          printf '#include <TargetConditionals.h>\n' | "${PREBUILT_CXX}" -arch arm64 -isysroot "${IOS_SDK_PATH}" -miphoneos-version-min=10.0 -dM -E -x objective-c++ - 2>&1 | grep -E "TARGET_OS_(OSX|IPHONE|IOS|SIMULATOR)" || true
+          echo "--- with -target arm64-apple-ios10.0 ---"
+          printf '#include <TargetConditionals.h>\n' | "${PREBUILT_CXX}" -target arm64-apple-ios10.0 -isysroot "${IOS_SDK_PATH}" -miphoneos-version-min=10.0 -dM -E -x objective-c++ - 2>&1 | grep -E "TARGET_OS_(OSX|IPHONE|IOS|SIMULATOR)" || true
+
+          echo "=== Test 1: Prebuilt Clang 14 with explicit -target arm64-apple-ios / simulator ==="
+          if printf '%s\n' "${SMOKE_SRC}" | "${PREBUILT_CXX}" -target arm64-apple-ios10.0 -std=c++17 -fobjc-call-cxx-cdtors -isysroot "${IOS_SDK_PATH}" -miphoneos-version-min=10.0 -x objective-c++ -fsyntax-only - && \
+             printf '%s\n' "${SMOKE_SRC}" | "${PREBUILT_CXX}" -target arm64-apple-ios10.0-simulator -std=c++17 -fobjc-call-cxx-cdtors -isysroot "${IOSSIM_SDK_PATH}" -miphonesimulator-version-min=10.0 -x objective-c++ -fsyntax-only -; then
+            echo "Test 1 PASSED! Patching build_plugins/toolchain/ios/BUILD.gn to pass -target arm64-apple-ios for device toolchains."
+            python3 - << 'EOF'
+          from pathlib import Path
+          p = Path("build_plugins/toolchain/ios/BUILD.gn")
+          text = p.read_text(encoding="utf-8")
+          old = 'sysroot_flags = "-isysroot $ios_device_sdk_path -miphoneos-version-min=$ios_deployment_target"'
+          new = 'sysroot_flags = "-isysroot $ios_device_sdk_path -target arm64-apple-ios$ios_deployment_target -miphoneos-version-min=$ios_deployment_target"'
+          assert old in text, "Expected sysroot_flags pattern not found in build_plugins/toolchain/ios/BUILD.gn"
+          p.write_text(text.replace(old, new), encoding="utf-8")
+          print("[PATCH] Added -target arm64-apple-ios$ios_deployment_target to ios device toolchains")
+          EOF
+          else
+            echo "Test 1 failed with prebuilt Clang 14 on iPhoneOS18.5.sdk. Testing Test 2: Xcode native clang++..."
+            printf '%s\n' "${SMOKE_SRC}" | "${XCODE_CXX}" -arch arm64 -std=c++17 -fobjc-call-cxx-cdtors -isysroot "${IOS_SDK_PATH}" -miphoneos-version-min=10.0 -x objective-c++ -fsyntax-only -
+            printf '%s\n' "${SMOKE_SRC}" | "${XCODE_CXX}" -target arm64-apple-ios10.0-simulator -std=c++17 -fobjc-call-cxx-cdtors -isysroot "${IOSSIM_SDK_PATH}" -miphonesimulator-version-min=10.0 -x objective-c++ -fsyntax-only -
+            echo "Test 2 PASSED! Patching iOS toolchain to use Xcode native clang/clang++ (keeping prebuilt llvm-ar)."
+            python3 - "${XCODE_CXX}" << 'EOF'
+          import sys
+          from pathlib import Path
+
+          xcode_bin = str(Path(sys.argv[1]).parent) + "/"
+          p = Path("build_plugins/toolchain/ios/BUILD.gn")
+          text = p.read_text(encoding="utf-8")
+          old = (
+              '    if (toolchain_args.current_os == "ios" && use_xcode_clang) {\n'
+              '      prefix = ""\n'
+              '      _ar = "${prefix}ar"\n'
+              '    } else {\n'
+              '      prefix = rebase_path("$clang_base_path/bin/", root_build_dir)\n'
+              '      _ar = "${prefix}llvm-ar"\n'
+              '    }'
+          )
+          new = (
+              '    if (toolchain_args.current_os == "ios") {\n'
+              f'      prefix = "{xcode_bin}"\n'
+              '      _ar = rebase_path("$clang_base_path/bin/llvm-ar", root_build_dir)\n'
+              '    } else {\n'
+              '      prefix = rebase_path("$clang_base_path/bin/", root_build_dir)\n'
+              '      _ar = "${prefix}llvm-ar"\n'
+              '    }'
+          )
+          assert old in text, "Expected toolchain prefix block not found"
+          p.write_text(text.replace(old, new, 1), encoding="utf-8")
+          print(f"[PATCH] Switched iOS toolchain cc/cxx/ld to Xcode clang ({xcode_bin}) while keeping llvm-ar")
+
+          sec = Path("build/config/security/BUILD.gn")
+          if sec.exists():
+              stext = sec.read_text(encoding="utf-8")
+              flag = '"-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",'
+              if flag in stext:
+                  sec.write_text(stext.replace(flag, "# removed for Xcode clang compatibility"), encoding="utf-8")
+                  print("[PATCH] Removed Clang-14-only -enable-trivial-auto-var-init-zero-knowing flag")
+          EOF
+          fi
 
       - name: Build ArkUI-X iOS SDK (with soft timeout & live heartbeat)
         id: build
