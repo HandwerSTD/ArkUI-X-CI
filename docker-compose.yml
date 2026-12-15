@@ -1,0 +1,24 @@
+services:
+  arkuix-builder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: arkuix-android-builder:ubuntu22.04
+    container_name: arkuix-android-builder
+    restart: unless-stopped
+    tty: true
+    stdin_open: true
+    volumes:
+      # Named volumes reside inside D:\Docker\data\disk\docker_data.vhdx (native Linux ext4 on D: drive)
+      - arkuix_src:/workspace/arkui-x
+      - arkuix_ccache:/root/.ccache
+      # Host output directory on D: drive for exporting compiled Android artifacts
+      - ./output:/workspace/output
+    environment:
+      - JAVA_HOME=/opt/jdk-18.0.2
+      - ANDROID_HOME=/opt/android-sdk
+      - CCACHE_DIR=/root/.ccache
+
+volumes:
+  arkuix_src:
+  arkuix_ccache:

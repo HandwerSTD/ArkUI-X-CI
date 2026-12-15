@@ -1,0 +1,285 @@
+name: Build ArkUI-X iOS SDK
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'ArkUI-X manifest branch or tag (e.g. master, ArkUI-X-1.0.0-Release)'
+        required: true
+        default: 'master'
+        type: string
+      runner:
+        description: 'macOS runner (macos-15 recommended: Apple Silicon)'
+        required: true
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-15
+          - macos-14
+          - macos-15-intel
+      runtime_mode:
+        description: 'Runtime mode (release / debug / profile)'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+          - profile
+      gen_full_sdk:
+        description: 'Build full SDK (release + debug + profile; takes longer & more disk)'
+        required: false
+        default: false
+        type: boolean
+      xcode_path:
+        description: 'Optional Xcode path (leave empty for runner default, e.g. /Applications/Xcode_16.2.app)'
+        required: false
+        default: ''
+        type: string
+      extra_gn_args:
+        description: 'Optional extra --gn-args (space-separated key=value pairs, e.g. build_target_arch=\"arm64\")'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Also publish built SDK archives to a GitHub Release (useful for >2GB artifacts)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-sdk:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 350
+
+    env:
+      ARKUIX_DIR: ${{ runner.temp }}/arkui-x
+      UA_PATCH_DIR: ${{ runner.temp }}/python-ua-patch
+      GIT_TERMINAL_PROMPT: '0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+
+    steps:
+      - name: Show runner info & select Xcode
+        run: |
+          uname -a
+          sw_vers
+          sysctl -n hw.ncpu hw.memsize
+          echo "=== Available Xcode installations ==="
+          ls -d /Applications/Xcode*.app || true
+          if [ -n "${{ inputs.xcode_path }}" ] && [ -d "${{ inputs.xcode_path }}" ]; then
+            sudo xcode-select -s "${{ inputs.xcode_path }}/Contents/Developer"
+          fi
+          ACTIVE_XCODE="$(xcode-select -p)"
+          echo "ACTIVE_XCODE=${ACTIVE_XCODE}" >> "$GITHUB_ENV"
+          echo "Active Xcode: ${ACTIVE_XCODE}"
+          xcodebuild -version
+          xcodebuild -showsdks
+          df -h
+
+      - name: Free disk space on macOS runner
+        run: |
+          echo "=== Disk before cleanup ==="
+          df -h /
+
+          # Keep only the active Xcode installation; remove other Xcode versions to reclaim 20~40 GB
+          ACTIVE_APP="$(dirname "$(dirname "${ACTIVE_XCODE}")")"
+          echo "Keeping active Xcode app: ${ACTIVE_APP}"
+          for app in /Applications/Xcode*.app; do
+            if [ -d "$app" ] && [ "$app" != "$ACTIVE_APP" ]; then
+              echo "Removing unused Xcode: $app"
+              sudo rm -rf "$app" || true
+            fi
+          done
+
+          # Remove large toolchains not needed for iOS-only ArkUI-X build
+          sudo rm -rf \
+            /Users/runner/Library/Android \
+            /usr/local/lib/android \
+            /Applications/Visual\ Studio.app \
+            /Applications/Firefox.app \
+            /Applications/Google\ Chrome.app \
+            /Applications/Microsoft\ Edge.app \
+            /usr/local/share/dotnet \
+            /usr/local/share/powershell \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/PyPy \
+            /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/go \
+            ~/.gradle ~/.m2 ~/.cocoapods ~/.cache || true
+
+          # Remove unused simulator runtimes (watchOS / tvOS / visionOS) while keeping iOS SDK
+          xcrun simctl runtime list || true
+          xcrun simctl runtime delete all --notUsedSinceDays 0 2>/dev/null || true
+          brew cleanup -s || true
+
+          echo "=== Disk after cleanup ==="
+          df -h /
+
+      - name: Install Homebrew dependencies & Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install macOS CLI tools, repo & User-Agent workaround
+        run: |
+          brew install wget coreutils ccache git-lfs
+
+          # Install GitCode repo tool
+          mkdir -p "$HOME/.local/bin"
+          curl -fSL "https://raw.gitcode.com/gitcode-dev/repo/raw/main/repo-py3" -o "$HOME/.local/bin/repo"
+          chmod a+x "$HOME/.local/bin/repo"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+          python3 -m pip install --user --break-system-packages requests || python3 -m pip install --user requests
+
+          # Huawei Cloud mirror rejects default Python-urllib User-Agent with HTTP 403.
+          # Inject a lightweight sitecustomize.py via PYTHONPATH only during prebuilts_download.sh.
+          mkdir -p "${UA_PATCH_DIR}"
+          cat > "${UA_PATCH_DIR}/sitecustomize.py" << 'EOF'
+          import urllib.request
+          opener = urllib.request.build_opener()
+          opener.addheaders = [("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")]
+          urllib.request.install_opener(opener)
+          EOF
+
+          # Non-interactive git & git-lfs config
+          git lfs install
+          git config --global user.name "arkuix-ci"
+          git config --global user.email "arkuix-ci@users.noreply.github.com"
+          git config --global color.ui auto
+          git config --global http.postBuffer 524288000
+
+          java -version
+
+      - name: Sync ArkUI-X source code (${{ inputs.branch }})
+        run: |
+          mkdir -p "${ARKUIX_DIR}"
+          cd "${ARKUIX_DIR}"
+
+          repo init \
+            -u https://gitcode.com/arkui-x/manifest.git \
+            -b "${{ inputs.branch }}" \
+            --no-repo-verify \
+            --depth=1 </dev/null
+
+          # Retry sync if GitCode has transient HTTPS resets
+          repo sync -c --no-tags -j8 || repo sync -c --no-tags -j4 || repo sync -c --no-tags -j2
+          repo forall -c 'git lfs pull'
+
+          echo "=== Disk after repo sync ==="
+          du -sh "${ARKUIX_DIR}"
+          df -h /
+
+      - name: Download ArkUI-X prebuilt toolchains for macOS
+        run: |
+          cd "${ARKUIX_DIR}"
+          PYTHONPATH="${UA_PATCH_DIR}" bash ./build/prebuilts_download.sh --build-arkuix --skip-ssl --disable-rich
+
+          # Remove cached prebuilt archives outside source dir to reclaim ~4-5 GB
+          rm -rf "${ARKUIX_DIR}/../openharmony_prebuilts" || true
+
+          # On Apple Silicon (darwin-arm64), gn/ninja are unpacked into darwin-x86/bin while build.sh checks darwin-arm64/bin
+          if [ "$(uname -m)" = "arm64" ] && [ -d "prebuilts/build-tools/darwin-x86/bin" ] && [ ! -e "prebuilts/build-tools/darwin-arm64/bin" ]; then
+            mkdir -p "prebuilts/build-tools/darwin-arm64"
+            ln -sfn "../darwin-x86/bin" "prebuilts/build-tools/darwin-arm64/bin"
+          fi
+
+          # Ensure Rosetta 2 is available on Apple Silicon for x86_64 prebuilt tools (node, gn, clang)
+          if [ "$(uname -m)" = "arm64" ]; then
+            softwareupdate --install-rosetta --agree-to-license 2>/dev/null || true
+          fi
+
+          echo "=== Disk after prebuilts download ==="
+          du -sh "${ARKUIX_DIR}/prebuilts"
+          df -h /
+
+      - name: Build ArkUI-X iOS SDK
+        run: |
+          cd "${ARKUIX_DIR}"
+
+          BUILD_CMD=(
+            ./build.sh
+            --product-name arkui-x
+            --target-os ios
+            --runtime-mode "${{ inputs.runtime_mode }}"
+          )
+
+          if [ "${{ inputs.gen_full_sdk }}" = "true" ]; then
+            BUILD_CMD+=(--gn-args gen_full_sdk=true)
+          fi
+
+          if [ -n "${{ inputs.extra_gn_args }}" ]; then
+            for arg in ${{ inputs.extra_gn_args }}; do
+              BUILD_CMD+=(--gn-args "$arg")
+            done
+          fi
+
+          echo "Running: ${BUILD_CMD[*]}"
+          set -o pipefail
+          "${BUILD_CMD[@]}" 2>&1 | tee "${RUNNER_TEMP}/build_ios.log"
+
+      - name: Package iOS SDK artifacts
+        id: package
+        run: |
+          STAGE_DIR="${RUNNER_TEMP}/ios-sdk-artifacts"
+          mkdir -p "${STAGE_DIR}"
+
+          cd "${ARKUIX_DIR}"
+          echo "=== Inspecting out/arkui-x ==="
+          find out/arkui-x -maxdepth 4 \( -name "*.zip" -o -name "*.xcframework" -o -name "*.framework" -o -name "darwin" \) 2>/dev/null | head -n 80
+
+          # Collect packaged SDK zips if generated under out/arkui-x/packages
+          if [ -d "out/arkui-x/packages/arkui-x/darwin" ]; then
+            cp -R out/arkui-x/packages/arkui-x/darwin/* "${STAGE_DIR}/"
+          elif [ -d "out/arkui-x/packages" ]; then
+            find out/arkui-x/packages -name "*.zip" -exec cp {} "${STAGE_DIR}/" \;
+          fi
+
+          # Fallback: archive unpacked SDK directory if no zip was produced
+          if [ -z "$(ls -A "${STAGE_DIR}")" ] && [ -d "out/arkui-x/arkui-x/darwin" ]; then
+            tar -czf "${STAGE_DIR}/arkui-x-ios-sdk-darwin-${{ inputs.runtime_mode }}.tar.gz" -C "out/arkui-x/arkui-x" darwin
+          fi
+
+          # Also record build metadata & git revisions
+          cat > "${STAGE_DIR}/BUILD_INFO.txt" << EOF
+          Branch: ${{ inputs.branch }}
+          Runner: ${{ inputs.runner }}
+          RuntimeMode: ${{ inputs.runtime_mode }}
+          GenFullSDK: ${{ inputs.gen_full_sdk }}
+          ExtraGnArgs: ${{ inputs.extra_gn_args }}
+          Xcode: $(xcodebuild -version | tr '\n' ' ')
+          BuiltAtUTC: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          EOF
+
+          ls -lh "${STAGE_DIR}"
+          echo "stage_dir=${STAGE_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkui-x-ios-build-log
+          path: ${{ runner.temp }}/build_ios.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload iOS SDK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: arkui-x-ios-sdk-${{ inputs.branch }}-${{ inputs.runtime_mode }}
+          path: ${{ steps.package.outputs.stage_dir }}
+          retention-days: 14
+
+      - name: Publish to GitHub Release (optional)
+        if: inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="arkui-x-ios-$(date -u +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" "${{ steps.package.outputs.stage_dir }}"/* \
+            --title "ArkUI-X iOS SDK (${{ inputs.branch }} / ${{ inputs.runtime_mode }})" \
+            --notes "Built on GitHub Actions (${{ inputs.runner }}), branch=${{ inputs.branch }}, runtime_mode=${{ inputs.runtime_mode }}, gen_full_sdk=${{ inputs.gen_full_sdk }}."
