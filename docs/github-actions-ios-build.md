@@ -4,9 +4,8 @@
 
 ## 使用方式
 
-1. 在 GitHub 新建一个仓库（**建议 Public 仓库**以获得免费 macOS runner 额度；Private 仓库会按分钟计费，macOS runner 按 10x 计费）。
-2. 将 `.github/workflows/build-ios-sdk.yml` 推送到该仓库默认分支（例如 `main`）。
-3. 打开仓库的 **Actions** -> **Build ArkUI-X iOS SDK** -> 点击 **Run workflow**。
+1. 在 GitHub 打开仓库 **Actions** -> **Build ArkUI-X iOS SDK** -> 点击 **Run workflow**。
+2. 首次运行建议保持默认参数：`target_scope=arm64-device-only`、`runtime_mode=release`、`runner=macos-15`。
 
 ## 关键参数说明
 
@@ -14,20 +13,18 @@
 | --- | --- | --- |
 | `branch` | `master` | `arkui-x/manifest` 的分支或 Tag（如 `master`、`ArkUI-X-1.0.0-Release`） |
 | `runner` | `macos-15` | 推荐 `macos-15`（Apple Silicon，速度快且预装最新 Xcode） |
+| `target_scope` | `arm64-device-only` | `arm64-device-only` 仅编 iOS 真机 ARM64（目标数约 1/3，单次即可编完）；`all` 编真机 + ARM64/x86_64 模拟器（配合 `ccache` 接力缓存） |
 | `runtime_mode` | `release` | 可选 `release` / `debug` / `profile` |
-| `gen_full_sdk` | `false` | 设为 `true` 会同时编译 release/debug/profile 全版本 SDK（耗时和磁盘占用明显增加） |
+| `gen_full_sdk` | `false` | 仅在 `target_scope=all` 时生效，同时编译 release/debug/profile 全版本 SDK |
 | `xcode_path` | 空 | 留空使用 runner 默认 Xcode；如需固定版本可填如 `/Applications/Xcode_16.2.app` |
-| `extra_gn_args` | 空 | 额外 GN 参数，空格分隔，例如 `build_target_arch="arm64"`（仅编真机 arm64，进一步提速省空间） |
-| `publish_release` | `false` | 设为 `true` 会自动将产物发布到 GitHub Release，方便下载大文件 |
+| `extra_gn_args` | 空 | 额外 GN 参数，空格分隔 |
+| `soft_timeout_minutes` | `290` | 软超时分钟数（默认 4 小时 50 分）；到点会优雅中止并**优先保存 `ccache` 缓存**，避免撞上 GitHub 6 小时硬超时白跑 |
+| `publish_release` | `false` | 设为 `true` 会自动将产物发布到 GitHub Release |
 
-## 工作流已内置的关键踩坑处理
+## 工作流已内置的踩坑修复与优化
 
-1. **自动清理 macOS runner 磁盘空间**：GitHub 托管的 macOS runner 初始剩余空间紧张，脚本会自动保留当前激活的 Xcode 并删除其他冗余 Xcode、Android SDK、无用浏览器/工具链缓存以及下载后的 `openharmony_prebuilts` 压缩包，尽可能腾出空间。
-2. **修复华为云镜像源 403 问题**：通过 `PYTHONPATH` 注入轻量 `sitecustomize.py` 设置浏览器 `User-Agent`，避免 `prebuilts_download.sh` 下载华为云工具链时触发 HTTP 403。
-3. **Apple Silicon (`darwin-arm64`) 路径兼容**：ArkUI-X `prebuilts_download_config.json` 将 macOS 的 `gn`/`ninja` 解压至 `prebuilts/build-tools/darwin-x86/bin`，而 `build.sh` 在 arm64 下查找 `darwin-arm64/bin`，脚本会自动建立软链并确保 Rosetta 2 可用。
-4. **失败自动留存日志**：若编译失败，会自动将 `build_ios.log` 上传为 Artifact（保留 7 天）方便排查。
-
-## 注意事项
-
-- GitHub 免费托管 `macos-15` runner 存在单 Job 6 小时超时与本地磁盘上限；首次测试建议先保持 `gen_full_sdk=false`，必要时配合 `extra_gn_args` 缩小目标架构（如 `build_target_arch="arm64"`）。
-- 如需将 `publish_release` 设为 `true`，请确保仓库 **Settings -> Actions -> General -> Workflow permissions** 允许 `Read and write permissions`（工作流中也已声明 `permissions: contents: write`）。
+1. **修复海外节点 npm 卡死与 ohpm 503**：自动将 `build.sh` 与 `prebuilts_download.sh` 的 npm 源切换为 `https://registry.npmjs.org/`（保留 `@ohos` 源），配置 npm 30s 超时防挂起，并跳过纯 SDK 编译不需要的 `oh-command-line-tools`（海外常 503）。
+2. **修复 `build/misc/mac/find_sdk.py` 不认 macOS 15+ SDK**：自动放宽正则支持 `MacOSX15+` / `MacOSX26+`。
+3. **绕过 `raw.gitcode.com` WAF 418 与华为云 403**：通过 Homebrew 直接安装 `repo`，并在 `prebuilts_download.sh` 注入浏览器 User-Agent。
+4. **`ccache` 跨次接力缓存 + 软超时保护**：若选择了 `target_scope=all` 单次来不及编完，290 分钟时会自动落盘保存 `ccache`，再次用相同参数点击 **Run workflow** 即可命中缓存快速接力完成。
+5. **每 5 分钟心跳日志**：打印当前最占 CPU 的进程、磁盘剩余空间与 `ccache` 统计，一眼判断是正在全速编译还是卡住。

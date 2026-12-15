@@ -17,6 +17,14 @@ on:
           - macos-15
           - macos-14
           - macos-15-intel
+      target_scope:
+        description: 'arm64-device-only (~1/3 targets, fits 1 run) or all (device + simulators, may relay via ccache)'
+        required: true
+        default: 'arm64-device-only'
+        type: choice
+        options:
+          - arm64-device-only
+          - all
       runtime_mode:
         description: 'Runtime mode (release / debug / profile)'
         required: true
@@ -27,7 +35,7 @@ on:
           - debug
           - profile
       gen_full_sdk:
-        description: 'Build full SDK (release + debug + profile; takes longer & more disk)'
+        description: 'Build full SDK (release + debug + profile; only effective with target_scope=all)'
         required: false
         default: false
         type: boolean
@@ -37,12 +45,17 @@ on:
         default: ''
         type: string
       extra_gn_args:
-        description: 'Optional extra --gn-args (space-separated key=value pairs, e.g. build_target_arch=\"arm64\")'
+        description: 'Optional extra --gn-args (space-separated key=value pairs)'
         required: false
         default: ''
         type: string
+      soft_timeout_minutes:
+        description: 'Soft build timeout in minutes before gracefully saving ccache (must be < 340)'
+        required: false
+        default: '290'
+        type: string
       publish_release:
-        description: 'Also publish built SDK archives to a GitHub Release (useful for >2GB artifacts)'
+        description: 'Also publish built SDK archives to a GitHub Release'
         required: false
         default: false
         type: boolean
@@ -53,17 +66,29 @@ permissions:
 jobs:
   build-ios-sdk:
     runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 350
+    timeout-minutes: 355
 
     env:
       GIT_TERMINAL_PROMPT: '0'
       HOMEBREW_NO_AUTO_UPDATE: '1'
+      CCACHE_COMPRESS: '1'
+      CCACHE_COMPRESSLEVEL: '6'
+      CCACHE_MAXSIZE: '8G'
+      CCACHE_SLOPPINESS: 'time_macros,include_file_mtime,include_file_ctime'
+      npm_config_registry: 'https://registry.npmjs.org/'
+      npm_config_fetch_retries: '2'
+      npm_config_fetch_retry_mintimeout: '3000'
+      npm_config_fetch_retry_maxtimeout: '15000'
+      npm_config_fetch_timeout: '30000'
 
     steps:
       - name: Show runner info & select Xcode
         run: |
           echo "ARKUIX_DIR=${RUNNER_TEMP}/arkui-x" >> "$GITHUB_ENV"
           echo "UA_PATCH_DIR=${RUNNER_TEMP}/python-ua-patch" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          mkdir -p "${RUNNER_TEMP}/ccache"
+
           uname -a
           sw_vers
           sysctl -n hw.ncpu hw.memsize
@@ -112,7 +137,7 @@ jobs:
             /opt/hostedtoolcache/go \
             ~/.gradle ~/.m2 ~/.cocoapods ~/.cache || true
 
-          # Remove unused simulator runtimes (watchOS / tvOS / visionOS) while keeping iOS SDK
+          # Remove unused simulator runtimes while keeping iOS SDK
           xcrun simctl runtime list || true
           xcrun simctl runtime delete all --notUsedSinceDays 0 2>/dev/null || true
           brew cleanup -s || true
@@ -120,7 +145,17 @@ jobs:
           echo "=== Disk after cleanup ==="
           df -h /
 
-      - name: Install Homebrew dependencies & Java
+      - name: Restore ccache across relay runs
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}-${{ github.run_id }}
+          restore-keys: |
+            arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}-
+            arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-
+
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -131,6 +166,8 @@ jobs:
           # Install repo via Homebrew directly (avoids raw.gitcode.com WAF HTTP 418 on overseas runners)
           brew install wget coreutils ccache git-lfs repo
           repo --version || true
+          ccache -z || true
+          ccache -s || true
 
           python3 -m pip install --user --break-system-packages requests || python3 -m pip install --user requests
 
@@ -175,7 +212,11 @@ jobs:
       - name: Download ArkUI-X prebuilt toolchains for macOS
         run: |
           cd "${ARKUIX_DIR}"
-          PYTHONPATH="${UA_PATCH_DIR}" bash ./build/prebuilts_download.sh --build-arkuix --skip-ssl --disable-rich
+          PYTHONPATH="${UA_PATCH_DIR}" bash ./build/prebuilts_download.sh \
+            --build-arkuix \
+            --skip-ssl \
+            --disable-rich \
+            --npm-registry https://registry.npmjs.org/
 
           # Remove cached prebuilt archives outside source dir to reclaim ~4-5 GB
           rm -rf "${ARKUIX_DIR}/../openharmony_prebuilts" || true
@@ -195,14 +236,14 @@ jobs:
           du -sh "${ARKUIX_DIR}/prebuilts"
           df -h /
 
-      - name: Build ArkUI-X iOS SDK
+      - name: Patch scripts for macOS 15+ SDK & overseas npm/ohpm
         run: |
           cd "${ARKUIX_DIR}"
 
-          # Fix OpenHarmony build/misc/mac/find_sdk.py regex which only matches MacOSX 10.x~14.x
-          # so macOS 15+ / 26+ SDKs on modern Xcode are recognized properly.
           python3 - << 'EOF'
           from pathlib import Path
+
+          # 1. Fix OpenHarmony build/misc/mac/find_sdk.py regex (only matched MacOSX 10~14)
           p = Path("build/misc/mac/find_sdk.py")
           text = p.read_text(encoding="utf-8")
           old = "re.findall('^MacOSX(1[0,1,2,3,4]\\.\\d+)\\.sdk$', s)"
@@ -214,19 +255,51 @@ jobs:
                   "best_sdk = sorted(sdks, key=lambda v: list(parse_version(v)))[0]",
               )
               p.write_text(text, encoding="utf-8")
-              print("Patched build/misc/mac/find_sdk.py for macOS 15+ SDK support")
+              print("[PATCH] Updated build/misc/mac/find_sdk.py for macOS 15+ SDK support")
           else:
-              print("find_sdk.py already updated or pattern changed; skipping patch")
+              print("[PATCH] find_sdk.py pattern not found; skipping")
+
+          # 2. Patch build_plugins/build_scripts/build.sh for GitHub Actions overseas runners:
+          #    - Use registry.npmjs.org instead of repo.huaweicloud.com/repository/npm/ (avoids hangs/503s)
+          #    - Skip oh-command-line-tools (dbankcdn.cn 503s overseas; ohpm is only needed for HAP app builds)
+          bp = Path("build_plugins/build_scripts/build.sh")
+          btext = bp.read_text(encoding="utf-8")
+          if "https://repo.huaweicloud.com/repository/npm/" in btext:
+              btext = btext.replace(
+                  "https://repo.huaweicloud.com/repository/npm/",
+                  "https://registry.npmjs.org/",
+              )
+              print("[PATCH] Switched npm registry in build.sh to https://registry.npmjs.org/")
+          old_ohpm = 'if [[ ! -f "${SOURCE_ROOT_DIR}/prebuilts/build-tools/common/oh-command-line-tools/ohpm/bin/ohpm" ]]; then'
+          if old_ohpm in btext:
+              btext = btext.replace(
+                  old_ohpm,
+                  'if [[ "${ENABLE_OHPM_INIT:-false}" == "true" && ! -f "${SOURCE_ROOT_DIR}/prebuilts/build-tools/common/oh-command-line-tools/ohpm/bin/ohpm" ]]; then',
+              )
+              print("[PATCH] Guarded init_ohpm in build.sh (skipped for pure SDK builds)")
+          bp.write_text(btext, encoding="utf-8")
           EOF
+
+      - name: Build ArkUI-X iOS SDK (with soft timeout & live heartbeat)
+        id: build
+        run: |
+          cd "${ARKUIX_DIR}"
 
           BUILD_CMD=(
             ./build.sh
             --product-name arkui-x
             --target-os ios
             --runtime-mode "${{ inputs.runtime_mode }}"
+            --ccache
           )
 
-          if [ "${{ inputs.gen_full_sdk }}" = "true" ]; then
+          if [ "${{ inputs.target_scope }}" = "arm64-device-only" ]; then
+            if [ "${{ inputs.runtime_mode }}" = "release" ] || [ "${{ inputs.runtime_mode }}" = "profile" ]; then
+              BUILD_CMD+=(--gn-args 'build_target_arch="arm64"')
+            else
+              echo "::warning::target_scope=arm64-device-only is supported for release/profile; building default debug set."
+            fi
+          elif [ "${{ inputs.gen_full_sdk }}" = "true" ]; then
             BUILD_CMD+=(--gn-args gen_full_sdk=true)
           fi
 
@@ -236,12 +309,61 @@ jobs:
             done
           fi
 
-          echo "Running: ${BUILD_CMD[*]}"
+          SOFT_MINS="${{ inputs.soft_timeout_minutes || '290' }}"
+          echo "Running (soft timeout ${SOFT_MINS}m): ${BUILD_CMD[*]}"
+
+          # Background heartbeat every 5 min so we always know whether clang++/npm/link is actively working
+          (
+            while true; do
+              sleep 300
+              echo "=== [HEARTBEAT $(date -u +%H:%M:%S)] Top processes & disk ==="
+              ps -eo pcpu,pmem,comm -r | head -n 8 || true
+              df -h / | tail -n 1 || true
+              ccache -s 2>/dev/null | grep -E "Cacheable|Hits|Misses|Cache size" || true
+            done
+          ) &
+          HEARTBEAT_PID=$!
+          trap 'kill "${HEARTBEAT_PID}" 2>/dev/null || true' EXIT
+
+          set +e
           set -o pipefail
-          "${BUILD_CMD[@]}" 2>&1 | tee "${RUNNER_TEMP}/build_ios.log"
+          gtimeout --signal=TERM --kill-after=60 "${SOFT_MINS}m" "${BUILD_CMD[@]}" 2>&1 | tee "${RUNNER_TEMP}/build_ios.log"
+          BUILD_RC=$?
+          set -e
+
+          kill "${HEARTBEAT_PID}" 2>/dev/null || true
+          echo "build_rc=${BUILD_RC}" >> "$GITHUB_OUTPUT"
+
+          if [ "${BUILD_RC}" -eq 124 ]; then
+            echo "::notice::Soft timeout (${SOFT_MINS}m) reached cleanly. ccache will be saved next — trigger 'Run workflow' again to resume and finish!"
+            exit 0
+          elif [ "${BUILD_RC}" -ne 0 ]; then
+            echo "::error::ArkUI-X iOS build failed with exit code ${BUILD_RC}"
+            exit "${BUILD_RC}"
+          fi
+
+      - name: Save ccache for next relay / incremental build
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}-${{ github.run_id }}
+
+      - name: Show ccache statistics & relay status
+        if: always()
+        run: |
+          ccache -s || true
+          if [ "${{ steps.build.outputs.build_rc }}" = "124" ]; then
+            echo "================================================================="
+            echo "PARTIAL BUILD SAVED TO CCACHE (soft timeout reached cleanly)."
+            echo "Click 'Run workflow' again with the same inputs to finish!"
+            echo "================================================================="
+            exit 1
+          fi
 
       - name: Package iOS SDK artifacts
         id: package
+        if: steps.build.outputs.build_rc == '0'
         run: |
           STAGE_DIR="${RUNNER_TEMP}/ios-sdk-artifacts"
           mkdir -p "${STAGE_DIR}"
@@ -250,22 +372,20 @@ jobs:
           echo "=== Inspecting out/arkui-x ==="
           find out/arkui-x -maxdepth 4 \( -name "*.zip" -o -name "*.xcframework" -o -name "*.framework" -o -name "darwin" \) 2>/dev/null | head -n 80
 
-          # Collect packaged SDK zips if generated under out/arkui-x/packages
           if [ -d "out/arkui-x/packages/arkui-x/darwin" ]; then
             cp -R out/arkui-x/packages/arkui-x/darwin/* "${STAGE_DIR}/"
           elif [ -d "out/arkui-x/packages" ]; then
             find out/arkui-x/packages -name "*.zip" -exec cp {} "${STAGE_DIR}/" \;
           fi
 
-          # Fallback: archive unpacked SDK directory if no zip was produced
           if [ -z "$(ls -A "${STAGE_DIR}")" ] && [ -d "out/arkui-x/arkui-x/darwin" ]; then
-            tar -czf "${STAGE_DIR}/arkui-x-ios-sdk-darwin-${{ inputs.runtime_mode }}.tar.gz" -C "out/arkui-x/arkui-x" darwin
+            tar -czf "${STAGE_DIR}/arkui-x-ios-sdk-darwin-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}.tar.gz" -C "out/arkui-x/arkui-x" darwin
           fi
 
-          # Also record build metadata & git revisions
           cat > "${STAGE_DIR}/BUILD_INFO.txt" << EOF
           Branch: ${{ inputs.branch }}
           Runner: ${{ inputs.runner }}
+          TargetScope: ${{ inputs.target_scope }}
           RuntimeMode: ${{ inputs.runtime_mode }}
           GenFullSDK: ${{ inputs.gen_full_sdk }}
           ExtraGnArgs: ${{ inputs.extra_gn_args }}
@@ -276,28 +396,29 @@ jobs:
           ls -lh "${STAGE_DIR}"
           echo "stage_dir=${STAGE_DIR}" >> "$GITHUB_OUTPUT"
 
-      - name: Upload build log on failure
+      - name: Upload build log on failure or relay
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: arkui-x-ios-build-log
+          name: arkui-x-ios-build-log-${{ github.run_id }}
           path: ${{ runner.temp }}/build_ios.log
           if-no-files-found: ignore
           retention-days: 7
 
       - name: Upload iOS SDK artifacts
+        if: steps.build.outputs.build_rc == '0'
         uses: actions/upload-artifact@v4
         with:
-          name: arkui-x-ios-sdk-${{ inputs.branch }}-${{ inputs.runtime_mode }}
+          name: arkui-x-ios-sdk-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}
           path: ${{ steps.package.outputs.stage_dir }}
           retention-days: 14
 
       - name: Publish to GitHub Release (optional)
-        if: inputs.publish_release == true
+        if: steps.build.outputs.build_rc == '0' && inputs.publish_release == true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="arkui-x-ios-$(date -u +%Y%m%d-%H%M%S)"
           gh release create "$TAG" "${{ steps.package.outputs.stage_dir }}"/* \
-            --title "ArkUI-X iOS SDK (${{ inputs.branch }} / ${{ inputs.runtime_mode }})" \
-            --notes "Built on GitHub Actions (${{ inputs.runner }}), branch=${{ inputs.branch }}, runtime_mode=${{ inputs.runtime_mode }}, gen_full_sdk=${{ inputs.gen_full_sdk }}."
+            --title "ArkUI-X iOS SDK (${{ inputs.branch }} / ${{ inputs.target_scope }} / ${{ inputs.runtime_mode }})" \
+            --notes "Built on GitHub Actions (${{ inputs.runner }}), branch=${{ inputs.branch }}, target_scope=${{ inputs.target_scope }}, runtime_mode=${{ inputs.runtime_mode }}, gen_full_sdk=${{ inputs.gen_full_sdk }}."
