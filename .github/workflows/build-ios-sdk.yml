@@ -86,8 +86,10 @@ jobs:
         run: |
           echo "ARKUIX_DIR=${RUNNER_TEMP}/arkui-x" >> "$GITHUB_ENV"
           echo "UA_PATCH_DIR=${RUNNER_TEMP}/python-ua-patch" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
-          mkdir -p "${RUNNER_TEMP}/ccache"
+          echo "CCACHE_BASE=${HOME}" >> "$GITHUB_ENV"
+          echo "CCACHE_LOCAL_DIR=.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${HOME}/.ccache" >> "$GITHUB_ENV"
+          mkdir -p "${HOME}/.ccache"
 
           uname -a
           sw_vers
@@ -149,7 +151,7 @@ jobs:
         id: ccache-restore
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/ccache
+          path: ~/.ccache
           key: arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}-${{ github.run_id }}
           restore-keys: |
             arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}-
@@ -445,11 +447,17 @@ jobs:
           path: ${{ runner.temp }}/arkui-x/third_party/MoltenVK/Package/Release/MoltenVK/static/MoltenVK.xcframework
           key: arkuix-moltenvk-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
 
+      - name: Clean ccache log files before saving cache
+        if: always()
+        run: |
+          rm -f "${HOME}/.ccache"/ccache*.log* || true
+          du -sh "${HOME}/.ccache" 2>/dev/null || true
+
       - name: Save ccache for next relay / incremental build
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/ccache
+          path: ~/.ccache
           key: arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}-${{ github.run_id }}
 
       - name: Show ccache statistics & relay status
