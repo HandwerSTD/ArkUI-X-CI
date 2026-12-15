@@ -18,13 +18,14 @@ on:
           - macos-14
           - macos-15-intel
       target_scope:
-        description: 'all (device + simulators, recommended, relays via ccache) or arm64-device-only'
+        description: 'arm64-device-and-sim (device + arm64 sim, skips x64 sim, default), arm64-device-only, or all'
         required: true
-        default: 'all'
+        default: 'arm64-device-and-sim'
         type: choice
         options:
-          - all
+          - arm64-device-and-sim
           - arm64-device-only
+          - all
       runtime_mode:
         description: 'Runtime mode (release / debug / profile)'
         required: true
@@ -315,6 +316,51 @@ jobs:
               )
               print("[PATCH] Guarded init_ohpm in build.sh (skipped for pure SDK builds)")
           bp.write_text(btext, encoding="utf-8")
+
+          # 3. For arm64-device-and-sim, skip x86_64-simulator (saves ~1/3 build time) and make
+          #    post_build.py build xcframeworks directly from arm64 device + arm64 simulator when x86_64 sim is absent.
+          target_scope = "${{ inputs.target_scope }}"
+          if target_scope == "arm64-device-and-sim":
+              psd = Path("build_plugins/sdk/parse_sdk_description.py")
+              if psd.exists():
+                  ptext = psd.read_text(encoding="utf-8")
+                  ptext = ptext.replace(
+                      "res.extend(['arm64-simulator', 'x86_64-simulator', 'x86_64'])",
+                      "res.extend(['arm64-simulator', 'x86_64'])",
+                  )
+                  ptext = ptext.replace(
+                      "        for arch in arch_list:\n            res.append(arch.replace('-debug', ''))",
+                      "        for arch in arch_list:\n            if arch != 'x86_64-simulator':\n                res.append(arch.replace('-debug', ''))",
+                  )
+                  psd.write_text(ptext, encoding="utf-8")
+                  print("[PATCH] Excluded x86_64-simulator in build_plugins/sdk/parse_sdk_description.py")
+
+              pb = Path("build_plugins/sdk/post_build.py")
+              if pb.exists():
+                  pbtext = pb.read_text(encoding="utf-8")
+                  old_lipo = """                # merge x86_64 simulator and arm64 simulator
+                shutil.copytree(arm64_sim_fwk, arm64_x86_64_sim_fwk, dirs_exist_ok=True)
+                proc1 = subprocess.Popen(['lipo', '-create', '{}/{}'.format(arm64_sim_fwk, dylib_name),
+                                '{}/{}'.format(x86_64_sim_fwk, dylib_name), '-output',
+                                '{}/{}'.format(arm64_x86_64_sim_fwk, dylib_name)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8')
+                proc1.communicate()
+                if proc1.returncode:
+                    raise Exception('merge framework error: {}', proc1.stderr)"""
+                  new_lipo = """                # merge x86_64 simulator and arm64 simulator (if x86_64 simulator was built)
+                shutil.copytree(arm64_sim_fwk, arm64_x86_64_sim_fwk, dirs_exist_ok=True)
+                if os.path.exists(os.path.join(x86_64_sim_fwk, dylib_name)):
+                    proc1 = subprocess.Popen(['lipo', '-create', '{}/{}'.format(arm64_sim_fwk, dylib_name),
+                                    '{}/{}'.format(x86_64_sim_fwk, dylib_name), '-output',
+                                    '{}/{}'.format(arm64_x86_64_sim_fwk, dylib_name)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8')
+                    proc1.communicate()
+                    if proc1.returncode:
+                        raise Exception('merge framework error: {}', proc1.stderr)"""
+                  if old_lipo in pbtext:
+                      pbtext = pbtext.replace(old_lipo, new_lipo)
+                      pb.write_text(pbtext, encoding="utf-8")
+                      print("[PATCH] Guarded x86_64-simulator lipo merge in build_plugins/sdk/post_build.py")
           EOF
 
           # 4. Fix MacOSX15+ SDK _Float16 incompatibility with ArkUI-X prebuilt Clang 14 (x86_64 host toolchain).
