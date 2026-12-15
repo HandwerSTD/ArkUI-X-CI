@@ -73,7 +73,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       CCACHE_COMPRESS: '1'
       CCACHE_COMPRESSLEVEL: '6'
-      CCACHE_MAXSIZE: '8G'
+      CCACHE_MAXSIZE: '5G'
       CCACHE_SLOPPINESS: 'time_macros,include_file_mtime,include_file_ctime'
       npm_config_registry: 'https://registry.npmjs.org/'
       npm_config_fetch_retries: '2'
@@ -209,6 +209,22 @@ jobs:
           du -sh "${ARKUIX_DIR}"
           df -h /
 
+      - name: Compute prebuilts config hash
+        id: prebuilts-hash
+        run: |
+          HASH="$(shasum -a 256 "${ARKUIX_DIR}/build_plugins/prebuilts_download_config.json" | awk '{print $1}' | cut -c1-16)"
+          echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
+          echo "Prebuilts config hash: ${HASH}"
+
+      - name: Restore prebuilt toolchain archives cache
+        id: prebuilts-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/openharmony_prebuilts
+          key: arkuix-prebuilts-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.hash }}
+          restore-keys: |
+            arkuix-prebuilts-${{ inputs.runner }}-
+
       - name: Download ArkUI-X prebuilt toolchains for macOS
         run: |
           cd "${ARKUIX_DIR}"
@@ -217,9 +233,6 @@ jobs:
             --skip-ssl \
             --disable-rich \
             --npm-registry https://registry.npmjs.org/
-
-          # Remove cached prebuilt archives outside source dir to reclaim ~4-5 GB
-          rm -rf "${ARKUIX_DIR}/../openharmony_prebuilts" || true
 
           # On Apple Silicon (darwin-arm64), gn/ninja are unpacked into darwin-x86/bin while build.sh checks darwin-arm64/bin
           if [ "$(uname -m)" = "arm64" ] && [ -d "prebuilts/build-tools/darwin-x86/bin" ] && [ ! -e "prebuilts/build-tools/darwin-arm64/bin" ]; then
@@ -232,8 +245,19 @@ jobs:
             softwareupdate --install-rosetta --agree-to-license 2>/dev/null || true
           fi
 
-          echo "=== Disk after prebuilts download ==="
-          du -sh "${ARKUIX_DIR}/prebuilts"
+          du -sh "${ARKUIX_DIR}/prebuilts" "${RUNNER_TEMP}/openharmony_prebuilts" 2>/dev/null || true
+
+      - name: Save prebuilt toolchain archives cache (on miss)
+        if: steps.prebuilts-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/openharmony_prebuilts
+          key: arkuix-prebuilts-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.hash }}
+
+      - name: Clean temporary prebuilt archives to reclaim disk space
+        run: |
+          rm -rf "${RUNNER_TEMP}/openharmony_prebuilts" || true
+          echo "=== Disk after prebuilts download & cleanup ==="
           df -h /
 
       - name: Patch scripts for macOS 15+ SDK & overseas npm/ohpm

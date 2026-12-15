@@ -26,5 +26,7 @@
 1. **修复海外节点 npm 卡死与 ohpm 503**：自动将 `build.sh` 与 `prebuilts_download.sh` 的 npm 源切换为 `https://registry.npmjs.org/`（保留 `@ohos` 源），配置 npm 30s 超时防挂起，并跳过纯 SDK 编译不需要的 `oh-command-line-tools`（海外常 503）。
 2. **修复 `build/misc/mac/find_sdk.py` 不认 macOS 15+ SDK**：自动放宽正则支持 `MacOSX15+` / `MacOSX26+`。
 3. **绕过 `raw.gitcode.com` WAF 418 与华为云 403**：通过 Homebrew 直接安装 `repo`，并在 `prebuilts_download.sh` 注入浏览器 User-Agent。
-4. **`ccache` 跨次接力缓存 + 软超时保护**：若选择了 `target_scope=all` 单次来不及编完，290 分钟时会自动落盘保存 `ccache`，再次用相同参数点击 **Run workflow** 即可命中缓存快速接力完成。
+4. **预编译工具链缓存 + `ccache` 跨次接力缓存**：
+   - 按 `prebuilts_download_config.json` 哈希缓存 `openharmony_prebuilts` 压缩包（约 2 GB，远小于解压后的 11 GB），下次触发直接跳过跨洋下载、本地直接校验解压，保存完缓存后即删除压缩包释放磁盘；
+   - `ccache` 上限设为 `5G`（与工具链缓存合计约 7 GB，安全低于 GitHub 单仓库 10 GB 缓存上限，不会互相挤出）；若选择了 `target_scope=all` 单次来不及编完，290 分钟时会自动落盘保存 `ccache`，再次触发即可接力完成。
 5. **每 5 分钟心跳日志**：打印当前最占 CPU 的进程、磁盘剩余空间与 `ccache` 统计，一眼判断是正在全速编译还是卡住。
