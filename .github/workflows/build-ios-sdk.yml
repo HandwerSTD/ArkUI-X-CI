@@ -218,14 +218,14 @@ jobs:
           echo "mvk_sha=${MVK_SHA}" >> "$GITHUB_OUTPUT"
           echo "Prebuilts config hash: ${HASH}, MoltenVK SHA: ${MVK_SHA}"
 
-      - name: Restore MoltenVK static xcframework cache (saves ~60 min)
+      - name: Restore MoltenVK static xcframework cache (saves ~25-60 min)
         id: moltenvk-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/arkui-x/third_party/MoltenVK/Package/Release/MoltenVK/static/MoltenVK.xcframework
-          key: arkuix-moltenvk-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
+          key: arkuix-moltenvk-${{ inputs.runner }}-${{ inputs.target_scope }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
           restore-keys: |
-            arkuix-moltenvk-${{ inputs.runner }}-
+            arkuix-moltenvk-${{ inputs.runner }}-${{ inputs.target_scope }}-
 
       - name: Restore prebuilt toolchain archives cache
         id: prebuilts-cache
@@ -313,7 +313,94 @@ jobs:
               )
               print("[PATCH] Guarded init_ohpm in build.sh (skipped for pure SDK builds)")
           bp.write_text(btext, encoding="utf-8")
+
+          # 3. For arm64-device-only builds, skip iOS simulator build in third_party/MoltenVK/build_moltenvk_ios.sh
+          #    (cuts MoltenVK compile time from ~65 min down to ~20 min).
+          target_scope = "${{ inputs.target_scope }}"
+          if target_scope == "arm64-device-only":
+              mvk = Path("third_party/MoltenVK/build_moltenvk_ios.sh")
+              if mvk.exists():
+                  mtext = mvk.read_text(encoding="utf-8")
+                  mtext = mtext.replace(
+                      'if [[ -f "$DEVICE_LIB" && -f "$SIMULATOR_LIB" ]]; then',
+                      'if [[ -f "$DEVICE_LIB" ]]; then',
+                  )
+                  mtext = mtext.replace(
+                      './build_external_deps_only.sh --ios --iossim',
+                      './build_external_deps_only.sh --ios',
+                  )
+                  mtext = mtext.replace(
+                      '  log "Building simulator (iossim)..."\n  make iossim',
+                      '  log "Skipping simulator (iossim) for arm64-device-only"',
+                  )
+                  mtext = mtext.replace(
+                      'if [[ ! -f "$SIMULATOR_LIB" ]]; then\n  log "Simulator library not found: $SIMULATOR_LIB"\n  exit 1\nfi',
+                      '# Simulator library check skipped for arm64-device-only',
+                  )
+                  mvk.write_text(mtext, encoding="utf-8")
+                  print("[PATCH] Patched third_party/MoltenVK/build_moltenvk_ios.sh to build ios device only")
           EOF
+
+          # 4. Fix MacOSX15+ SDK _Float16 incompatibility with ArkUI-X prebuilt Clang 14 (x86_64 host toolchain).
+          #    Clang 14 on x86_64 does not support _Float16, causing MacOSX15.5.sdk/usr/include/math.h to fail.
+          #    Guard _Float16 declarations only when __clang_major__ < 15 && __x86_64__ (Xcode Apple Clang unaffected).
+          MACOS_SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "MacOSX SDK path: ${MACOS_SDK_PATH}"
+          sudo python3 - "${MACOS_SDK_PATH}" << 'EOF'
+          import re, sys
+          from pathlib import Path
+
+          sdk = Path(sys.argv[1])
+          inc = sdk / "usr" / "include"
+          guard_start = "#if !(defined(__clang__) && __clang_major__ < 15 && defined(__x86_64__)) /* arkui-x clang14 fix */\n"
+          guard_end = "#endif\n"
+
+          for rel in ["math.h"]:
+              hp = inc / rel
+              if not hp.exists():
+                  continue
+              lines = hp.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
+              if any("arkui-x clang14 fix" in l for l in lines):
+                  print(f"[PATCH] {hp} already patched")
+                  continue
+              out = []
+              i = 0
+              patched_blocks = 0
+              while i < len(lines):
+                  if re.search(r"\b_Float16\b", lines[i]) and not lines[i].lstrip().startswith(("#", "//", "/*")):
+                      out.append(guard_start)
+                      while i < len(lines):
+                          out.append(lines[i])
+                          if ";" in lines[i]:
+                              i += 1
+                              break
+                          i += 1
+                      out.append(guard_end)
+                      patched_blocks += 1
+                  else:
+                      out.append(lines[i])
+                      i += 1
+              if patched_blocks:
+                  hp.write_text("".join(out), encoding="utf-8")
+                  print(f"[PATCH] Guarded {patched_blocks} _Float16 declarations in {hp}")
+          EOF
+
+          # Immediate 1-second smoke test of prebuilt Clang 14 against patched MacOSX SDK
+          echo "=== Smoke testing prebuilt Clang 14 with MacOSX SDK ==="
+          "${ARKUIX_DIR}/prebuilts/clang/ohos/darwin-arm64/llvm/bin/clang++" \
+            -std=c++17 -isysroot "${MACOS_SDK_PATH}" -x c++ -fsyntax-only - << 'EOF'
+          #include <cmath>
+          #include <atomic>
+          #include <chrono>
+          #include <compare>
+          int main() { return 0; }
+          EOF
+          "${ARKUIX_DIR}/prebuilts/clang/ohos/darwin-arm64/llvm/bin/clang" \
+            -isysroot "${MACOS_SDK_PATH}" -x c -fsyntax-only - << 'EOF'
+          #include <math.h>
+          int main(void) { return 0; }
+          EOF
+          echo "Smoke test PASSED!"
 
       - name: Build ArkUI-X iOS SDK (with soft timeout & live heartbeat)
         id: build
@@ -382,7 +469,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/arkui-x/third_party/MoltenVK/Package/Release/MoltenVK/static/MoltenVK.xcframework
-          key: arkuix-moltenvk-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
+          key: arkuix-moltenvk-${{ inputs.runner }}-${{ inputs.target_scope }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
 
       - name: Save ccache for next relay / incremental build
         if: always()
