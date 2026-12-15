@@ -56,14 +56,14 @@ jobs:
     timeout-minutes: 350
 
     env:
-      ARKUIX_DIR: ${{ runner.temp }}/arkui-x
-      UA_PATCH_DIR: ${{ runner.temp }}/python-ua-patch
       GIT_TERMINAL_PROMPT: '0'
       HOMEBREW_NO_AUTO_UPDATE: '1'
 
     steps:
       - name: Show runner info & select Xcode
         run: |
+          echo "ARKUIX_DIR=${RUNNER_TEMP}/arkui-x" >> "$GITHUB_ENV"
+          echo "UA_PATCH_DIR=${RUNNER_TEMP}/python-ua-patch" >> "$GITHUB_ENV"
           uname -a
           sw_vers
           sysctl -n hw.ncpu hw.memsize
