@@ -84,11 +84,13 @@ jobs:
           echo "=== Disk before cleanup ==="
           df -h /
 
-          # Keep only the active Xcode installation; remove other Xcode versions to reclaim 20~40 GB
-          ACTIVE_APP="$(dirname "$(dirname "${ACTIVE_XCODE}")")"
-          echo "Keeping active Xcode app: ${ACTIVE_APP}"
+          # Keep only the active Xcode installation (resolve symlinks so we never delete the real target)
+          ACTIVE_APP_RAW="$(dirname "$(dirname "${ACTIVE_XCODE}")")"
+          ACTIVE_APP_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${ACTIVE_APP_RAW}")"
+          echo "Keeping active Xcode app: ${ACTIVE_APP_RAW} -> ${ACTIVE_APP_REAL}"
           for app in /Applications/Xcode*.app; do
-            if [ -d "$app" ] && [ "$app" != "$ACTIVE_APP" ]; then
+            APP_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$app")"
+            if [ -e "$app" ] && [ "$app" != "$ACTIVE_APP_RAW" ] && [ "$APP_REAL" != "$ACTIVE_APP_REAL" ]; then
               echo "Removing unused Xcode: $app"
               sudo rm -rf "$app" || true
             fi
@@ -196,6 +198,26 @@ jobs:
       - name: Build ArkUI-X iOS SDK
         run: |
           cd "${ARKUIX_DIR}"
+
+          # Fix OpenHarmony build/misc/mac/find_sdk.py regex which only matches MacOSX 10.x~14.x
+          # so macOS 15+ / 26+ SDKs on modern Xcode are recognized properly.
+          python3 - << 'EOF'
+          from pathlib import Path
+          p = Path("build/misc/mac/find_sdk.py")
+          text = p.read_text(encoding="utf-8")
+          old = "re.findall('^MacOSX(1[0,1,2,3,4]\\.\\d+)\\.sdk$', s)"
+          new = "re.findall(r'^MacOSX(\\d+\\.\\d+)\\.sdk$', s)"
+          if old in text:
+              text = text.replace(old, new)
+              text = text.replace(
+                  "best_sdk = sorted(sdks)[0]",
+                  "best_sdk = sorted(sdks, key=lambda v: list(parse_version(v)))[0]",
+              )
+              p.write_text(text, encoding="utf-8")
+              print("Patched build/misc/mac/find_sdk.py for macOS 15+ SDK support")
+          else:
+              print("find_sdk.py already updated or pattern changed; skipping patch")
+          EOF
 
           BUILD_CMD=(
             ./build.sh
