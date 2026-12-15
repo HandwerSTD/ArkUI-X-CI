@@ -126,13 +126,9 @@ jobs:
 
       - name: Install macOS CLI tools, repo & User-Agent workaround
         run: |
-          brew install wget coreutils ccache git-lfs
-
-          # Install GitCode repo tool
-          mkdir -p "$HOME/.local/bin"
-          curl -fSL "https://raw.gitcode.com/gitcode-dev/repo/raw/main/repo-py3" -o "$HOME/.local/bin/repo"
-          chmod a+x "$HOME/.local/bin/repo"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          # Install repo via Homebrew directly (avoids raw.gitcode.com WAF HTTP 418 on overseas runners)
+          brew install wget coreutils ccache git-lfs repo
+          repo --version || true
 
           python3 -m pip install --user --break-system-packages requests || python3 -m pip install --user requests
 
