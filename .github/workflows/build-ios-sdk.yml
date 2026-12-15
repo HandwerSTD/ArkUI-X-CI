@@ -18,13 +18,13 @@ on:
           - macos-14
           - macos-15-intel
       target_scope:
-        description: 'arm64-device-only (~1/3 targets, fits 1 run) or all (device + simulators, may relay via ccache)'
+        description: 'all (device + simulators, recommended, relays via ccache) or arm64-device-only'
         required: true
-        default: 'arm64-device-only'
+        default: 'all'
         type: choice
         options:
-          - arm64-device-only
           - all
+          - arm64-device-only
       runtime_mode:
         description: 'Runtime mode (release / debug / profile)'
         required: true
@@ -218,14 +218,14 @@ jobs:
           echo "mvk_sha=${MVK_SHA}" >> "$GITHUB_OUTPUT"
           echo "Prebuilts config hash: ${HASH}, MoltenVK SHA: ${MVK_SHA}"
 
-      - name: Restore MoltenVK static xcframework cache (saves ~25-60 min)
+      - name: Restore MoltenVK static xcframework cache (device + simulator, saves ~60 min)
         id: moltenvk-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/arkui-x/third_party/MoltenVK/Package/Release/MoltenVK/static/MoltenVK.xcframework
-          key: arkuix-moltenvk-${{ inputs.runner }}-${{ inputs.target_scope }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
+          key: arkuix-moltenvk-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
           restore-keys: |
-            arkuix-moltenvk-${{ inputs.runner }}-${{ inputs.target_scope }}-
+            arkuix-moltenvk-${{ inputs.runner }}-
 
       - name: Restore prebuilt toolchain archives cache
         id: prebuilts-cache
@@ -313,32 +313,6 @@ jobs:
               )
               print("[PATCH] Guarded init_ohpm in build.sh (skipped for pure SDK builds)")
           bp.write_text(btext, encoding="utf-8")
-
-          # 3. For arm64-device-only builds, skip iOS simulator build in third_party/MoltenVK/build_moltenvk_ios.sh
-          #    (cuts MoltenVK compile time from ~65 min down to ~20 min).
-          target_scope = "${{ inputs.target_scope }}"
-          if target_scope == "arm64-device-only":
-              mvk = Path("third_party/MoltenVK/build_moltenvk_ios.sh")
-              if mvk.exists():
-                  mtext = mvk.read_text(encoding="utf-8")
-                  mtext = mtext.replace(
-                      'if [[ -f "$DEVICE_LIB" && -f "$SIMULATOR_LIB" ]]; then',
-                      'if [[ -f "$DEVICE_LIB" ]]; then',
-                  )
-                  mtext = mtext.replace(
-                      './build_external_deps_only.sh --ios --iossim',
-                      './build_external_deps_only.sh --ios',
-                  )
-                  mtext = mtext.replace(
-                      '  log "Building simulator (iossim)..."\n  make iossim',
-                      '  log "Skipping simulator (iossim) for arm64-device-only"',
-                  )
-                  mtext = mtext.replace(
-                      'if [[ ! -f "$SIMULATOR_LIB" ]]; then\n  log "Simulator library not found: $SIMULATOR_LIB"\n  exit 1\nfi',
-                      '# Simulator library check skipped for arm64-device-only',
-                  )
-                  mvk.write_text(mtext, encoding="utf-8")
-                  print("[PATCH] Patched third_party/MoltenVK/build_moltenvk_ios.sh to build ios device only")
           EOF
 
           # 4. Fix MacOSX15+ SDK _Float16 incompatibility with ArkUI-X prebuilt Clang 14 (x86_64 host toolchain).
@@ -469,7 +443,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/arkui-x/third_party/MoltenVK/Package/Release/MoltenVK/static/MoltenVK.xcframework
-          key: arkuix-moltenvk-${{ inputs.runner }}-${{ inputs.target_scope }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
+          key: arkuix-moltenvk-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
 
       - name: Save ccache for next relay / incremental build
         if: always()

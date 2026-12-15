@@ -5,7 +5,7 @@
 ## 使用方式
 
 1. 在 GitHub 打开仓库 **Actions** -> **Build ArkUI-X iOS SDK** -> 点击 **Run workflow**。
-2. 首次运行建议保持默认参数：`target_scope=arm64-device-only`、`runtime_mode=release`、`runner=macos-15`。
+2. 首次运行直接保持默认参数即可：`target_scope=all`（含真机 + ARM64/x86_64 模拟器）、`runtime_mode=release`、`runner=macos-15`。
 
 ## 关键参数说明
 
@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | `branch` | `master` | `arkui-x/manifest` 的分支或 Tag（如 `master`、`ArkUI-X-1.0.0-Release`） |
 | `runner` | `macos-15` | 推荐 `macos-15`（Apple Silicon，速度快且预装最新 Xcode） |
-| `target_scope` | `arm64-device-only` | `arm64-device-only` 仅编 iOS 真机 ARM64（目标数约 1/3，单次即可编完）；`all` 编真机 + ARM64/x86_64 模拟器（配合 `ccache` 接力缓存） |
+| `target_scope` | `all` | `all` 编真机 + ARM64/x86_64 模拟器（默认，配合 `MoltenVK` + `ccache` 接力缓存）；`arm64-device-only` 仅编真机 ARM64 |
 | `runtime_mode` | `release` | 可选 `release` / `debug` / `profile` |
 | `gen_full_sdk` | `false` | 仅在 `target_scope=all` 时生效，同时编译 release/debug/profile 全版本 SDK |
 | `xcode_path` | 空 | 留空使用 runner 默认 Xcode；如需固定版本可填如 `/Applications/Xcode_16.2.app` |
