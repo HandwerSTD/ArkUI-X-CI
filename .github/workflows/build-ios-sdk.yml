@@ -554,6 +554,28 @@ jobs:
               assert old_sec in stext, "Expected auto_var_zero_init_config block not found"
               sec.write_text(stext.replace(old_sec, new_sec, 1), encoding="utf-8")
               print("[PATCH] Scoped -enable-trivial-auto-var-init-zero-knowing flag to non-ios (Clang 14 host only)")
+
+          # Keep -Wl,-dead_strip on mac/ios even when symbol_level=0 (otherwise unused absl CoreFoundation
+          # symbols in libabsl_base_static.a fail to link in es2abc).
+          comp = Path("build/config/compiler/BUILD.gn")
+          if comp.exists():
+              ctext = comp.read_text(encoding="utf-8")
+              old_ds = (
+                  '    if (is_mac || is_ios) {\n'
+                  '      if (symbol_level == 2) {\n'
+                  '        # Mac dead code stripping requires symbols.\n'
+                  '        common_optimize_on_ldflags += [ "-Wl,-dead_strip" ]\n'
+                  '      }\n'
+                  '    }'
+              )
+              new_ds = (
+                  '    if (is_mac || is_ios) {\n'
+                  '      common_optimize_on_ldflags += [ "-Wl,-dead_strip" ]\n'
+                  '    }'
+              )
+              assert old_ds in ctext, "Expected -Wl,-dead_strip block not found in build/config/compiler/BUILD.gn"
+              comp.write_text(ctext.replace(old_ds, new_ds, 1), encoding="utf-8")
+              print("[PATCH] Kept -Wl,-dead_strip enabled on mac/ios with symbol_level=0")
           EOF
           fi
 
