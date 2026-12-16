@@ -85,7 +85,7 @@ jobs:
       GIT_TERMINAL_PROMPT: '0'
       HOMEBREW_NO_AUTO_UPDATE: '1'
       CCACHE_COMPRESS: '1'
-      CCACHE_COMPRESSLEVEL: '6'
+      CCACHE_COMPRESSLEVEL: '1'
       CCACHE_MAXSIZE: '5G'
       CCACHE_SLOPPINESS: 'time_macros,include_file_mtime,include_file_ctime'
       npm_config_registry: 'https://registry.npmjs.org/'
@@ -166,10 +166,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
-          key: arkuix-ios-ccache-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}-${{ github.run_id }}
+          key: arkuix-ios-ccache-s0-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}-${{ github.run_id }}
           restore-keys: |
-            arkuix-ios-ccache-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}-
-            arkuix-ios-ccache-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-
+            arkuix-ios-ccache-s0-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}-
+            arkuix-ios-ccache-s0-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -562,13 +562,21 @@ jobs:
         run: |
           cd "${ARKUIX_DIR}"
 
+          NCPU="$(sysctl -n hw.ncpu)"
           BUILD_CMD=(
             ./build.sh
             --product-name arkui-x
             --target-os ios
             --runtime-mode "${CFG_RUNTIME_MODE}"
             --ccache
+            --ninja-args="-j${NCPU}"
           )
+
+          # Disable heavy -g2 DWARF debug info for release/profile SDKs (llvm-strip removes it anyway):
+          # cuts compile time 2~3x, halves RAM usage, and shrinks ccache objects 5~10x so all targets fit in 5GB.
+          if [ "${CFG_RUNTIME_MODE}" != "debug" ]; then
+            BUILD_CMD+=(--gn-args symbol_level=0)
+          fi
 
           if [ "${CFG_TARGET_SCOPE}" = "arm64-device-only" ]; then
             if [ "${CFG_RUNTIME_MODE}" = "release" ] || [ "${CFG_RUNTIME_MODE}" = "profile" ]; then
@@ -637,7 +645,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
-          key: arkuix-ios-ccache-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}-${{ github.run_id }}
+          key: arkuix-ios-ccache-s0-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}-${{ github.run_id }}
 
       - name: Show ccache statistics & relay status
         if: always()
