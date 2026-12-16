@@ -504,10 +504,25 @@ jobs:
           sec = Path("build/config/security/BUILD.gn")
           if sec.exists():
               stext = sec.read_text(encoding="utf-8")
-              flag = '"-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",'
-              if flag in stext:
-                  sec.write_text(stext.replace(flag, "# removed for Xcode clang compatibility"), encoding="utf-8")
-                  print("[PATCH] Removed Clang-14-only -enable-trivial-auto-var-init-zero-knowing flag")
+              old_sec = (
+                  'config("auto_var_zero_init_config") {\n'
+                  '  cflags = [\n'
+                  '    "-ftrivial-auto-var-init=zero",\n'
+                  '    "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang",\n'
+                  '  ]\n'
+                  '}'
+              )
+              new_sec = (
+                  'config("auto_var_zero_init_config") {\n'
+                  '  cflags = [ "-ftrivial-auto-var-init=zero" ]\n'
+                  '  if (current_os != "ios") {\n'
+                  '    cflags += [ "-enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang" ]\n'
+                  '  }\n'
+                  '}'
+              )
+              assert old_sec in stext, "Expected auto_var_zero_init_config block not found"
+              sec.write_text(stext.replace(old_sec, new_sec, 1), encoding="utf-8")
+              print("[PATCH] Scoped -enable-trivial-auto-var-init-zero-knowing flag to non-ios (Clang 14 host only)")
           EOF
           fi
 
