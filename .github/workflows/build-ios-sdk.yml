@@ -561,17 +561,17 @@ jobs:
           if comp.exists():
               ctext = comp.read_text(encoding="utf-8")
               old_ds = (
-                  '    if (is_mac || is_ios) {\n'
-                  '      if (symbol_level == 2) {\n'
-                  '        # Mac dead code stripping requires symbols.\n'
-                  '        common_optimize_on_ldflags += [ "-Wl,-dead_strip" ]\n'
-                  '      }\n'
-                  '    }'
+                  '  if (is_mac || is_ios) {\n'
+                  '    if (symbol_level == 2) {\n'
+                  '      # Mac dead code stripping requires symbols.\n'
+                  '      common_optimize_on_ldflags += [ "-Wl,-dead_strip" ]\n'
+                  '    }\n'
+                  '  }'
               )
               new_ds = (
-                  '    if (is_mac || is_ios) {\n'
-                  '      common_optimize_on_ldflags += [ "-Wl,-dead_strip" ]\n'
-                  '    }'
+                  '  if (is_mac || is_ios) {\n'
+                  '    common_optimize_on_ldflags += [ "-Wl,-dead_strip" ]\n'
+                  '  }'
               )
               assert old_ds in ctext, "Expected -Wl,-dead_strip block not found in build/config/compiler/BUILD.gn"
               comp.write_text(ctext.replace(old_ds, new_ds, 1), encoding="utf-8")
