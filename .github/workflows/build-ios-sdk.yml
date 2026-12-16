@@ -1,6 +1,9 @@
 name: Build ArkUI-X iOS SDK
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       branch:
@@ -70,6 +73,15 @@ jobs:
     timeout-minutes: 355
 
     env:
+      CFG_BRANCH: ${{ inputs.branch || 'master' }}
+      CFG_RUNNER: ${{ inputs.runner || 'macos-15' }}
+      CFG_TARGET_SCOPE: ${{ inputs.target_scope || 'arm64-device-and-sim' }}
+      CFG_RUNTIME_MODE: ${{ inputs.runtime_mode || 'release' }}
+      CFG_GEN_FULL_SDK: ${{ inputs.gen_full_sdk || false }}
+      CFG_XCODE_PATH: ${{ inputs.xcode_path || '' }}
+      CFG_EXTRA_GN_ARGS: ${{ inputs.extra_gn_args || '' }}
+      CFG_SOFT_TIMEOUT: ${{ inputs.soft_timeout_minutes || '290' }}
+      CFG_PUBLISH_RELEASE: ${{ inputs.publish_release || false }}
       GIT_TERMINAL_PROMPT: '0'
       HOMEBREW_NO_AUTO_UPDATE: '1'
       CCACHE_COMPRESS: '1'
@@ -92,13 +104,14 @@ jobs:
           echo "CCACHE_DIR=${HOME}/.ccache" >> "$GITHUB_ENV"
           mkdir -p "${HOME}/.ccache"
 
+          echo "Config: branch=${CFG_BRANCH}, runner=${CFG_RUNNER}, scope=${CFG_TARGET_SCOPE}, mode=${CFG_RUNTIME_MODE}"
           uname -a
           sw_vers
           sysctl -n hw.ncpu hw.memsize
           echo "=== Available Xcode installations ==="
           ls -d /Applications/Xcode*.app || true
-          if [ -n "${{ inputs.xcode_path }}" ] && [ -d "${{ inputs.xcode_path }}" ]; then
-            sudo xcode-select -s "${{ inputs.xcode_path }}/Contents/Developer"
+          if [ -n "${CFG_XCODE_PATH}" ] && [ -d "${CFG_XCODE_PATH}" ]; then
+            sudo xcode-select -s "${CFG_XCODE_PATH}/Contents/Developer"
           fi
           ACTIVE_XCODE="$(xcode-select -p)"
           echo "ACTIVE_XCODE=${ACTIVE_XCODE}" >> "$GITHUB_ENV"
@@ -153,10 +166,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
-          key: arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}-${{ github.run_id }}
+          key: arkuix-ios-ccache-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}-${{ github.run_id }}
           restore-keys: |
-            arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}-
-            arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-
+            arkuix-ios-ccache-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}-
+            arkuix-ios-ccache-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -193,14 +206,14 @@ jobs:
 
           java -version
 
-      - name: Sync ArkUI-X source code (${{ inputs.branch }})
+      - name: Sync ArkUI-X source code (${{ env.CFG_BRANCH }})
         run: |
           mkdir -p "${ARKUIX_DIR}"
           cd "${ARKUIX_DIR}"
 
           repo init \
             -u https://gitcode.com/arkui-x/manifest.git \
-            -b "${{ inputs.branch }}" \
+            -b "${CFG_BRANCH}" \
             --no-repo-verify \
             --depth=1 </dev/null
 
@@ -226,18 +239,18 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/arkui-x/third_party/MoltenVK/Package/Release/MoltenVK/static/MoltenVK.xcframework
-          key: arkuix-moltenvk-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
+          key: arkuix-moltenvk-${{ env.CFG_RUNNER }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
           restore-keys: |
-            arkuix-moltenvk-${{ inputs.runner }}-
+            arkuix-moltenvk-${{ env.CFG_RUNNER }}-
 
       - name: Restore prebuilt toolchain archives cache
         id: prebuilts-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/openharmony_prebuilts
-          key: arkuix-prebuilts-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.hash }}
+          key: arkuix-prebuilts-${{ env.CFG_RUNNER }}-${{ steps.prebuilts-hash.outputs.hash }}
           restore-keys: |
-            arkuix-prebuilts-${{ inputs.runner }}-
+            arkuix-prebuilts-${{ env.CFG_RUNNER }}-
 
       - name: Download ArkUI-X prebuilt toolchains for macOS
         run: |
@@ -266,7 +279,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/openharmony_prebuilts
-          key: arkuix-prebuilts-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.hash }}
+          key: arkuix-prebuilts-${{ env.CFG_RUNNER }}-${{ steps.prebuilts-hash.outputs.hash }}
 
       - name: Clean temporary prebuilt archives to reclaim disk space
         run: |
@@ -279,6 +292,7 @@ jobs:
           cd "${ARKUIX_DIR}"
 
           python3 - << 'EOF'
+          import os
           from pathlib import Path
 
           # 1. Fix OpenHarmony build/misc/mac/find_sdk.py regex (only matched MacOSX 10~14)
@@ -319,7 +333,7 @@ jobs:
 
           # 3. For arm64-device-and-sim, skip x86_64-simulator (saves ~1/3 build time) and make
           #    post_build.py build xcframeworks directly from arm64 device + arm64 simulator when x86_64 sim is absent.
-          target_scope = "${{ inputs.target_scope }}"
+          target_scope = os.environ.get("CFG_TARGET_SCOPE", "arm64-device-and-sim")
           if target_scope == "arm64-device-and-sim":
               psd = Path("build_plugins/sdk/parse_sdk_description.py")
               if psd.exists():
@@ -364,8 +378,6 @@ jobs:
           EOF
 
           # 4. Fix MacOSX15+ SDK _Float16 incompatibility with ArkUI-X prebuilt Clang 14 (x86_64 host toolchain).
-          #    Clang 14 on x86_64 does not support _Float16, causing MacOSX15.5.sdk/usr/include/math.h to fail.
-          #    Guard _Float16 declarations only when __clang_major__ < 15 && __x86_64__ (Xcode Apple Clang unaffected).
           MACOS_SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
           echo "MacOSX SDK path: ${MACOS_SDK_PATH}"
           sudo python3 - "${MACOS_SDK_PATH}" << 'EOF'
@@ -425,11 +437,10 @@ jobs:
           echo "macOS SDK smoke test PASSED!"
 
           # 5. Diagnose & fix iOS 18.5 SDK (Xcode 16.4) ObjC++ compilation.
-          #    First test prebuilt Clang 14 with explicit -target arm64-apple-ios / arm64-apple-ios-simulator
-          #    (build_plugins/toolchain/ios/BUILD.gn passed -target for arm64_sim but omitted it for arm64 device,
-          #    causing TargetConditionals.h to evaluate TARGET_OS_OSX=1 -> missing CVDisplayLink.h & NSInteger).
-          #    If prebuilt Clang 14 still cannot parse iPhoneOS18.5.sdk headers, cleanly switch iOS C/C++/ObjC++
-          #    compilation to Xcode's native ARM64 clang/clang++ while keeping prebuilt llvm-ar for @rspfile support.
+          #    Prebuilt Clang 14 cannot evaluate Xcode 16.4 TargetConditionals.h (TARGET_OS_IOS=0),
+          #    so automatically switch iOS target C/C++/ObjC++ compilation to Xcode's native ARM64 clang/clang++
+          #    (faster, zero Rosetta 2), while keeping prebuilt llvm-ar for @rspfile support and appending
+          #    -Wno-error after target cflags so newer Apple Clang 17 warnings (e.g. -Wvla-cxx-extension) do not fail builds.
           IOS_SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
           IOSSIM_SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
           PREBUILT_CXX="${ARKUIX_DIR}/prebuilts/clang/ohos/darwin-arm64/llvm/bin/clang++"
@@ -448,11 +459,6 @@ jobs:
           EOF
           )
 
-          echo "=== [Diagnostic] Prebuilt Clang 14 TargetConditionals without vs with -target ==="
-          printf '#include <TargetConditionals.h>\n' | "${PREBUILT_CXX}" -arch arm64 -isysroot "${IOS_SDK_PATH}" -miphoneos-version-min=10.0 -dM -E -x objective-c++ - 2>&1 | grep -E "TARGET_OS_(OSX|IPHONE|IOS|SIMULATOR)" || true
-          echo "--- with -target arm64-apple-ios10.0 ---"
-          printf '#include <TargetConditionals.h>\n' | "${PREBUILT_CXX}" -target arm64-apple-ios10.0 -isysroot "${IOS_SDK_PATH}" -miphoneos-version-min=10.0 -dM -E -x objective-c++ - 2>&1 | grep -E "TARGET_OS_(OSX|IPHONE|IOS|SIMULATOR)" || true
-
           echo "=== Test 1: Prebuilt Clang 14 with explicit -target arm64-apple-ios / simulator ==="
           if printf '%s\n' "${SMOKE_SRC}" | "${PREBUILT_CXX}" -target arm64-apple-ios10.0 -std=c++17 -fobjc-call-cxx-cdtors -isysroot "${IOS_SDK_PATH}" -miphoneos-version-min=10.0 -x objective-c++ -fsyntax-only - && \
              printf '%s\n' "${SMOKE_SRC}" | "${PREBUILT_CXX}" -target arm64-apple-ios10.0-simulator -std=c++17 -fobjc-call-cxx-cdtors -isysroot "${IOSSIM_SDK_PATH}" -miphonesimulator-version-min=10.0 -x objective-c++ -fsyntax-only -; then
@@ -468,10 +474,10 @@ jobs:
           print("[PATCH] Added -target arm64-apple-ios$ios_deployment_target to ios device toolchains")
           EOF
           else
-            echo "Test 1 failed with prebuilt Clang 14 on iPhoneOS18.5.sdk. Testing Test 2: Xcode native clang++..."
+            echo "Test 1 failed with prebuilt Clang 14 on iPhoneOS SDK. Testing Test 2: Xcode native clang++..."
             printf '%s\n' "${SMOKE_SRC}" | "${XCODE_CXX}" -arch arm64 -std=c++17 -fobjc-call-cxx-cdtors -isysroot "${IOS_SDK_PATH}" -miphoneos-version-min=10.0 -x objective-c++ -fsyntax-only -
             printf '%s\n' "${SMOKE_SRC}" | "${XCODE_CXX}" -target arm64-apple-ios10.0-simulator -std=c++17 -fobjc-call-cxx-cdtors -isysroot "${IOSSIM_SDK_PATH}" -miphonesimulator-version-min=10.0 -x objective-c++ -fsyntax-only -
-            echo "Test 2 PASSED! Patching iOS toolchain to use Xcode native clang/clang++ (keeping prebuilt llvm-ar)."
+            echo "Test 2 PASSED! Patching iOS toolchain to use Xcode native clang/clang++ (keeping prebuilt llvm-ar + trailing -Wno-error)."
             python3 - "${XCODE_CXX}" << 'EOF'
           import sys
           from pathlib import Path
@@ -498,8 +504,33 @@ jobs:
               '    }'
           )
           assert old in text, "Expected toolchain prefix block not found"
-          p.write_text(text.replace(old, new, 1), encoding="utf-8")
-          print(f"[PATCH] Switched iOS toolchain cc/cxx/ld to Xcode clang ({xcode_bin}) while keeping llvm-ar")
+          text = text.replace(old, new, 1)
+
+          # Append -Wno-error after target cflags on cc/cxx/objc/objcxx so newer Apple Clang 17 warnings
+          # (like -Wvla-cxx-extension in arkcompiler) do not fail targets that pass -Werror.
+          for old_cmd, new_cmd in [
+              (
+                  '{{cflags}} {{cflags_c}} -c {{source}} -o {{output}}',
+                  '{{cflags}} {{cflags_c}} -Wno-error -Wno-vla-cxx-extension -Wno-unknown-warning-option -c {{source}} -o {{output}}',
+              ),
+              (
+                  '{{cflags}} {{cflags_cc}} -c {{source}} -o {{output}}',
+                  '{{cflags}} {{cflags_cc}} -Wno-error -Wno-vla-cxx-extension -Wno-unknown-warning-option -c {{source}} -o {{output}}',
+              ),
+              (
+                  '{{cflags}} {{cflags_objc}} -c {{source}} -o {{output}}',
+                  '{{cflags}} {{cflags_objc}} -Wno-error -Wno-vla-cxx-extension -Wno-unknown-warning-option -c {{source}} -o {{output}}',
+              ),
+              (
+                  '{{cflags}} {{cflags_objcc}} -c {{source}} -o {{output}}',
+                  '{{cflags}} {{cflags_objcc}} -Wno-error -Wno-vla-cxx-extension -Wno-unknown-warning-option -c {{source}} -o {{output}}',
+              ),
+          ]:
+              assert old_cmd in text, f"Expected compile command fragment not found: {old_cmd}"
+              text = text.replace(old_cmd, new_cmd, 1)
+
+          p.write_text(text, encoding="utf-8")
+          print(f"[PATCH] Switched iOS toolchain to Xcode clang ({xcode_bin}) + llvm-ar + trailing -Wno-error")
 
           sec = Path("build/config/security/BUILD.gn")
           if sec.exists():
@@ -535,27 +566,27 @@ jobs:
             ./build.sh
             --product-name arkui-x
             --target-os ios
-            --runtime-mode "${{ inputs.runtime_mode }}"
+            --runtime-mode "${CFG_RUNTIME_MODE}"
             --ccache
           )
 
-          if [ "${{ inputs.target_scope }}" = "arm64-device-only" ]; then
-            if [ "${{ inputs.runtime_mode }}" = "release" ] || [ "${{ inputs.runtime_mode }}" = "profile" ]; then
+          if [ "${CFG_TARGET_SCOPE}" = "arm64-device-only" ]; then
+            if [ "${CFG_RUNTIME_MODE}" = "release" ] || [ "${CFG_RUNTIME_MODE}" = "profile" ]; then
               BUILD_CMD+=(--gn-args 'build_target_arch="arm64"')
             else
               echo "::warning::target_scope=arm64-device-only is supported for release/profile; building default debug set."
             fi
-          elif [ "${{ inputs.gen_full_sdk }}" = "true" ]; then
+          elif [ "${CFG_GEN_FULL_SDK}" = "true" ]; then
             BUILD_CMD+=(--gn-args gen_full_sdk=true)
           fi
 
-          if [ -n "${{ inputs.extra_gn_args }}" ]; then
-            for arg in ${{ inputs.extra_gn_args }}; do
+          if [ -n "${CFG_EXTRA_GN_ARGS}" ]; then
+            for arg in ${CFG_EXTRA_GN_ARGS}; do
               BUILD_CMD+=(--gn-args "$arg")
             done
           fi
 
-          SOFT_MINS="${{ inputs.soft_timeout_minutes || '290' }}"
+          SOFT_MINS="${CFG_SOFT_TIMEOUT:-290}"
           echo "Running (soft timeout ${SOFT_MINS}m): ${BUILD_CMD[*]}"
 
           # Background heartbeat every 5 min so we always know whether clang++/npm/link is actively working
@@ -593,7 +624,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/arkui-x/third_party/MoltenVK/Package/Release/MoltenVK/static/MoltenVK.xcframework
-          key: arkuix-moltenvk-${{ inputs.runner }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
+          key: arkuix-moltenvk-${{ env.CFG_RUNNER }}-${{ steps.prebuilts-hash.outputs.mvk_sha }}
 
       - name: Clean ccache log files before saving cache
         if: always()
@@ -606,7 +637,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
-          key: arkuix-ios-ccache-${{ inputs.runner }}-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}-${{ github.run_id }}
+          key: arkuix-ios-ccache-${{ env.CFG_RUNNER }}-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}-${{ github.run_id }}
 
       - name: Show ccache statistics & relay status
         if: always()
@@ -638,16 +669,16 @@ jobs:
           fi
 
           if [ -z "$(ls -A "${STAGE_DIR}")" ] && [ -d "out/arkui-x/arkui-x/darwin" ]; then
-            tar -czf "${STAGE_DIR}/arkui-x-ios-sdk-darwin-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}.tar.gz" -C "out/arkui-x/arkui-x" darwin
+            tar -czf "${STAGE_DIR}/arkui-x-ios-sdk-darwin-${CFG_TARGET_SCOPE}-${CFG_RUNTIME_MODE}.tar.gz" -C "out/arkui-x/arkui-x" darwin
           fi
 
           cat > "${STAGE_DIR}/BUILD_INFO.txt" << EOF
-          Branch: ${{ inputs.branch }}
-          Runner: ${{ inputs.runner }}
-          TargetScope: ${{ inputs.target_scope }}
-          RuntimeMode: ${{ inputs.runtime_mode }}
-          GenFullSDK: ${{ inputs.gen_full_sdk }}
-          ExtraGnArgs: ${{ inputs.extra_gn_args }}
+          Branch: ${CFG_BRANCH}
+          Runner: ${CFG_RUNNER}
+          TargetScope: ${CFG_TARGET_SCOPE}
+          RuntimeMode: ${CFG_RUNTIME_MODE}
+          GenFullSDK: ${CFG_GEN_FULL_SDK}
+          ExtraGnArgs: ${CFG_EXTRA_GN_ARGS}
           Xcode: $(xcodebuild -version | tr '\n' ' ')
           BuiltAtUTC: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
           EOF
@@ -668,16 +699,16 @@ jobs:
         if: steps.build.outputs.build_rc == '0'
         uses: actions/upload-artifact@v4
         with:
-          name: arkui-x-ios-sdk-${{ inputs.branch }}-${{ inputs.target_scope }}-${{ inputs.runtime_mode }}
+          name: arkui-x-ios-sdk-${{ env.CFG_BRANCH }}-${{ env.CFG_TARGET_SCOPE }}-${{ env.CFG_RUNTIME_MODE }}
           path: ${{ steps.package.outputs.stage_dir }}
           retention-days: 14
 
       - name: Publish to GitHub Release (optional)
-        if: steps.build.outputs.build_rc == '0' && inputs.publish_release == true
+        if: steps.build.outputs.build_rc == '0' && env.CFG_PUBLISH_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="arkui-x-ios-$(date -u +%Y%m%d-%H%M%S)"
           gh release create "$TAG" "${{ steps.package.outputs.stage_dir }}"/* \
-            --title "ArkUI-X iOS SDK (${{ inputs.branch }} / ${{ inputs.target_scope }} / ${{ inputs.runtime_mode }})" \
-            --notes "Built on GitHub Actions (${{ inputs.runner }}), branch=${{ inputs.branch }}, target_scope=${{ inputs.target_scope }}, runtime_mode=${{ inputs.runtime_mode }}, gen_full_sdk=${{ inputs.gen_full_sdk }}."
+            --title "ArkUI-X iOS SDK (${CFG_BRANCH} / ${CFG_TARGET_SCOPE} / ${CFG_RUNTIME_MODE})" \
+            --notes "Built on GitHub Actions (${CFG_RUNNER}), branch=${CFG_BRANCH}, target_scope=${CFG_TARGET_SCOPE}, runtime_mode=${CFG_RUNTIME_MODE}, gen_full_sdk=${CFG_GEN_FULL_SDK}."
